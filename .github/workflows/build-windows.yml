@@ -57,10 +57,21 @@ jobs:
           pip install -e .[dev]
 
       - name: Tests
+        shell: pwsh
         env:
           ARCHIVISION_FAKE_ASR: "1"
           QT_QPA_PLATFORM: offscreen
-        run: python -m pytest -q --ignore=tests/test_ui_smoke.py
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest -q -rfE --tb=short -p no:cacheprovider --ignore=tests/test_ui_smoke.py *> pytest.log
+          $code = $LASTEXITCODE
+          Get-Content pytest.log
+          if ($code -ne 0) {
+            # Résumé de l'échec visible sur la page publique du run (annotation)
+            $tail = (Get-Content pytest.log -Tail 60) -join "%0A"
+            Write-Host "::error title=Tests en échec::$tail"
+            exit 1
+          }
 
       - name: Test de l'interface (hors écran, non bloquant)
         continue-on-error: true
@@ -76,9 +87,13 @@ jobs:
         shell: pwsh
         run: |
           $p = Start-Process dist\ArchiVision\ArchiVision.exe -ArgumentList "--selftest" -Wait -PassThru
-          Get-Content dist\ArchiVision\selftest.log
-          Remove-Item dist\ArchiVision\selftest.log
-          if ($p.ExitCode -ne 0) { throw "Autotest en échec (code $($p.ExitCode))" }
+          $log = if (Test-Path dist\ArchiVision\selftest.log) { Get-Content dist\ArchiVision\selftest.log } else { @("selftest.log absent") }
+          $log
+          Remove-Item dist\ArchiVision\selftest.log -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0) {
+            Write-Host "::error title=Autotest de l'exécutable en échec::$(($log | Select-Object -Last 40) -join '%0A')"
+            exit 1
+          }
 
       - name: Installeur (Inno Setup)
         shell: pwsh
