@@ -157,19 +157,20 @@ class SearchService:
             rows = self.con.execute(
                 f"""SELECT s.media_id, s.start_ms, s.end_ms,
                            snippet(fts_transcript, 0, '<b>', '</b>', '…', 14) AS snip,
-                           bm25(fts_transcript) AS rank,
-                           m.title, m.file_name, m.project, m.shot_date,
-                           {thumb.format(ts='s.start_ms')} AS thumb
+                           bm25(fts_transcript) AS bm25_score,
+                           m.title, m.file_name, m.project, m.shot_date
                     FROM fts_transcript
                     JOIN transcript_segments s ON s.id = fts_transcript.rowid
                     JOIN media m ON m.id = s.media_id
                     WHERE fts_transcript MATCH ? AND {acl}{fsql}
-                    ORDER BY rank LIMIT 2000""",
+                    ORDER BY bm25_score LIMIT 2000""",
                 (pq.fts(), *acl_args, *fargs)).fetchall()
         except sqlite3.OperationalError as exc:
             raise SearchError(f"Requête invalide : {exc}") from None
 
         hits = self._group(rows)
+        for h in hits[:limit]:   # vignette la plus proche du passage (calculée ici : portable entre versions SQLite)
+            h.thumb = self._nearest_thumb(h.media_id, h.start_ms)
 
         # Correspondances dans les métadonnées (titre, projet, lieu, notes, nom de fichier, tags)
         terms = pq.phrases + pq.words
@@ -199,7 +200,7 @@ class SearchService:
             rs.sort(key=lambda r: r["start_ms"])
             cur: Hit | None = None
             for r in rs:
-                score = -r["rank"]  # bm25 : plus petit = meilleur
+                score = -r["bm25_score"]  # bm25 : plus petit = meilleur
                 if cur and r["start_ms"] - cur.end_ms <= GROUP_GAP_MS:
                     cur.end_ms = max(cur.end_ms, r["end_ms"])
                     cur.n_hits += 1
@@ -208,10 +209,15 @@ class SearchService:
                     cur.score += 0.1  # léger bonus aux moments riches en occurrences
                     continue
                 cur = Hit(mid, r["title"] or r["file_name"], r["file_name"], r["start_ms"], r["end_ms"],
-                          r["snip"], score, "parole", 1, r["thumb"], r["project"], r["shot_date"])
+                          r["snip"], score, "parole", 1, None, r["project"], r["shot_date"])
                 hits.append(cur)
         hits.sort(key=lambda h: h.score, reverse=True)
         return hits
+
+    def _nearest_thumb(self, media_id: int, ts_ms: int) -> str | None:
+        row = self.con.execute("SELECT path FROM thumbnails WHERE media_id=? ORDER BY ABS(ts_ms - ?) LIMIT 1",
+                               (media_id, ts_ms)).fetchone()
+        return row[0] if row else None
 
     def occurrences(self, media_id: int, text: str) -> list[tuple[int, int]]:
         """Plages [début, fin] d'une requête dans une vidéo : marqueurs de la timeline du lecteur."""
