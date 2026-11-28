@@ -1,0 +1,372 @@
+"""Écran Bibliothèque : liste des vidéos, import, inspecteur de métadonnées."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                               QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+                               QPlainTextEdit, QProgressDialog, QPushButton, QSplitter, QTableView, QVBoxLayout,
+                               QWidget)
+
+from ..indexing import jobs as jobq
+from ..services.library_service import LibraryService
+from .common import STATUS_LABELS, Worker, fmt_ms, set_primary, show_error, thumb
+from .context import AppContext
+
+COLUMNS = [("", None), ("Titre", "title"), ("Durée", "duration_ms"), ("Date", "shot_date"),
+           ("Projet", "project"), ("Lieu", "location"), ("Collection", "collection_name"), ("État", "status")]
+
+
+class MediaModel(QAbstractTableModel):
+    def __init__(self):
+        super().__init__()
+        self.rows: list = []
+
+    def set_rows(self, rows):
+        self.beginResetModel()
+        self.rows = list(rows)
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if orientation == Qt.Horizontal and role == Qt.DisplayRole:
+            return COLUMNS[section][0]
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        r = self.rows[index.row()]
+        key = COLUMNS[index.column()][1]
+        if role == Qt.DecorationRole and index.column() == 0:
+            return thumb(r["thumb"], 96)
+        if role == Qt.DisplayRole and key:
+            v = r[key]
+            if key == "duration_ms":
+                return fmt_ms(v, False) if v else ""
+            if key == "status":
+                return STATUS_LABELS.get(v, v)
+            if key == "title":
+                return v or r["file_name"]
+            return v or ""
+        if role == Qt.ToolTipRole:
+            return r["file_name"]
+        if role == Qt.UserRole:
+            return r["id"]
+        return None
+
+
+class ImportDialog(QDialog):
+    def __init__(self, collections, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Importer des vidéos")
+        self.setMinimumWidth(520)
+        self.files: list[Path] = []
+        lay = QVBoxLayout(self)
+        row = QHBoxLayout()
+        b_dir = QPushButton("Choisir un dossier ou un disque…")
+        b_files = QPushButton("Choisir des fichiers…")
+        b_dir.clicked.connect(self._pick_dir)
+        b_files.clicked.connect(self._pick_files)
+        row.addWidget(b_dir)
+        row.addWidget(b_files)
+        lay.addLayout(row)
+        self.summary = QLabel("Aucun fichier sélectionné.")
+        self.summary.setObjectName("muted")
+        lay.addWidget(self.summary)
+        form = QFormLayout()
+        self.collection = QComboBox()
+        self.collection.addItem("(aucune)", None)
+        for c in collections:
+            self.collection.addItem(c["name"], c["id"])
+        self.project, self.location, self.date = QLineEdit(), QLineEdit(), QLineEdit()
+        self.date.setPlaceholderText("AAAA-MM-JJ (sinon lue dans le fichier)")
+        form.addRow("Collection", self.collection)
+        form.addRow("Projet", self.project)
+        form.addRow("Lieu", self.location)
+        form.addRow("Date de tournage", self.date)
+        lay.addLayout(form)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        set_primary(btns.button(QDialogButtonBox.Ok)).setText("Importer et indexer")
+        btns.accepted.connect(self._ok)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+    def _pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "Dossier à importer (sous-dossiers inclus)")
+        if d:
+            self.files = LibraryService.scan(d)
+            self.summary.setText(f"{len(self.files)} vidéo(s) trouvée(s) dans {d}")
+
+    def _pick_files(self):
+        fs, _ = QFileDialog.getOpenFileNames(
+            self, "Vidéos à importer", "",
+            "Vidéos (*.mp4 *.m4v *.mov *.mkv *.avi *.mxf *.mts *.m2ts *.ts *.mpg *.mpeg *.wmv *.webm *.dv);;"
+            "Tous les fichiers (*)")
+        if fs:
+            self.files = [Path(f) for f in fs]
+            self.summary.setText(f"{len(self.files)} fichier(s) sélectionné(s)")
+
+    def _ok(self):
+        if not self.files:
+            show_error(self, "Sélectionnez au moins un dossier ou un fichier.")
+            return
+        self.accept()
+
+    def meta(self) -> dict:
+        return {"project": self.project.text().strip(), "location": self.location.text().strip(),
+                "shot_date": self.date.text().strip()}
+
+
+class Inspector(QWidget):
+    saved = Signal()
+
+    def __init__(self, ctx: AppContext):
+        super().__init__()
+        self.ctx = ctx
+        self.media_id = None
+        lay = QVBoxLayout(self)
+        self.header = QLabel("Sélectionnez une vidéo")
+        self.header.setObjectName("h1")
+        self.header.setWordWrap(True)
+        lay.addWidget(self.header)
+        self.tech = QLabel("")
+        self.tech.setObjectName("muted")
+        self.tech.setWordWrap(True)
+        self.tech.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.tech)
+        form = QFormLayout()
+        self.title, self.date, self.location, self.project, self.tags = (QLineEdit() for _ in range(5))
+        self.tags.setPlaceholderText("séparés par des virgules")
+        self.collection = QComboBox()
+        self.sensitive = QCheckBox("Contenu sensible")
+        self.notes = QPlainTextEdit()
+        self.notes.setFixedHeight(90)
+        form.addRow("Titre", self.title)
+        form.addRow("Date", self.date)
+        form.addRow("Lieu", self.location)
+        form.addRow("Projet", self.project)
+        form.addRow("Collection", self.collection)
+        form.addRow("Tags", self.tags)
+        form.addRow("Notes", self.notes)
+        form.addRow("", self.sensitive)
+        lay.addLayout(form)
+        self.save_btn = set_primary(QPushButton("Enregistrer"))
+        self.save_btn.clicked.connect(self._save)
+        lay.addWidget(self.save_btn)
+        lay.addStretch(1)
+        self.setEnabled(False)
+
+    def load(self, media_id: int | None):
+        self.media_id = media_id
+        if media_id is None:
+            self.setEnabled(False)
+            return
+        lib = LibraryService(self.ctx.con, self.ctx.session)
+        m = lib.get_media(media_id)
+        self.setEnabled(True)
+        self.header.setText(m["title"] or m["file_name"])
+        path = lib.media_path(media_id) if self.ctx.session.can("media.play") else None
+        res = f"{m['width']}×{m['height']}" if m["width"] else "audio seul"
+        self.tech.setText(
+            f"{m['file_name']} · {fmt_ms(m['duration_ms'], False)} · {res} · {m['video_codec'] or '?'} / "
+            f"{m['audio_codec'] or '?'} · {m['fps'] or '?'} i/s"
+            + (f" · TC {m['start_tc']}" if m["start_tc"] else "")
+            + f"\n{path if path else 'Fichier hors ligne (disque débranché ?)'}"
+            + f"\nLangue : {m['language'] or '—'} · État : {STATUS_LABELS.get(m['status'], m['status'])}")
+        self.title.setText(m["title"] or "")
+        self.date.setText(m["shot_date"] or "")
+        self.location.setText(m["location"] or "")
+        self.project.setText(m["project"] or "")
+        self.notes.setPlainText(m["notes"] or "")
+        self.sensitive.setChecked(bool(m["sensitive"]))
+        self.sensitive.setVisible(self.ctx.session.can("media.view_sensitive"))
+        self.tags.setText(", ".join(lib.tags(media_id)))
+        self.collection.clear()
+        self.collection.addItem("(aucune)", None)
+        for c in lib.collections():
+            self.collection.addItem(c["name"], c["id"])
+        self.collection.setCurrentIndex(max(0, self.collection.findData(m["collection_id"])))
+        from ..services.authorization import can_write_media
+        writable = can_write_media(self.ctx.con, self.ctx.session, media_id)
+        for w in (self.title, self.date, self.location, self.project, self.tags, self.notes):
+            w.setReadOnly(not writable)
+        self.collection.setEnabled(writable)
+        self.sensitive.setEnabled(writable)
+        self.save_btn.setVisible(writable)
+
+    def _save(self):
+        lib = LibraryService(self.ctx.con, self.ctx.session)
+        try:
+            lib.update_metadata(self.media_id, {
+                "title": self.title.text().strip() or None, "shot_date": self.date.text().strip() or None,
+                "location": self.location.text().strip() or None, "project": self.project.text().strip() or None,
+                "notes": self.notes.toPlainText().strip() or None, "collection_id": self.collection.currentData(),
+                "sensitive": int(self.sensitive.isChecked())})
+            lib.set_tags(self.media_id, self.tags.text().split(","))
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        self.saved.emit()
+
+
+class LibraryView(QWidget):
+    open_media = Signal(int, int, str)   # media_id, position ms, requête (marqueurs)
+
+    def __init__(self, ctx: AppContext):
+        super().__init__()
+        self.ctx = ctx
+        lay = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.import_btn = set_primary(QPushButton("Importer…"))
+        self.import_btn.clicked.connect(self._import)
+        self.import_btn.setVisible(ctx.session.can("library.import"))
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filtrer par titre, fichier, projet, lieu, notes…")
+        self.filter.textChanged.connect(self.refresh)
+        self.collection = QComboBox()
+        self.collection.currentIndexChanged.connect(self.refresh)
+        self.status = QComboBox()
+        self.status.addItem("Tous les états", None)
+        for k, v in STATUS_LABELS.items():
+            self.status.addItem(v, k)
+        self.status.currentIndexChanged.connect(self.refresh)
+        self.count = QLabel("")
+        self.count.setObjectName("muted")
+        for w in (self.import_btn, self.filter, self.collection, self.status, self.count):
+            bar.addWidget(w)
+        bar.setStretch(1, 1)
+        lay.addLayout(bar)
+
+        split = QSplitter()
+        self.model = MediaModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(60)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.table.setColumnWidth(0, 104)
+        self.table.setSortingEnabled(False)
+        self.table.doubleClicked.connect(self._open)
+        self.table.selectionModel().selectionChanged.connect(self._selected)
+        self.table.setContextMenuPolicy(Qt.ActionsContextMenu)
+        self._add_actions()
+        split.addWidget(self.table)
+        self.inspector = Inspector(ctx)
+        self.inspector.saved.connect(self.refresh)
+        split.addWidget(self.inspector)
+        split.setSizes([900, 360])
+        lay.addWidget(split, 1)
+        self.reload_collections()
+
+    def _add_actions(self):
+        from PySide6.QtGui import QAction
+        s = self.ctx.session
+        acts = [("Ouvrir dans le lecteur", self._open, s.can("media.play")),
+                ("Indexer en priorité", self._urgent, s.can("jobs.manage")),
+                ("Réindexer", self._reindex, s.can("jobs.manage")),
+                ("Retirer de la bibliothèque", self._remove, s.can("library.delete"))]
+        for label, fn, ok in acts:
+            if ok:
+                a = QAction(label, self.table)
+                a.triggered.connect(lambda _=False, f=fn: f())
+                self.table.addAction(a)
+
+    def reload_collections(self):
+        cur = self.collection.currentData()
+        self.collection.blockSignals(True)
+        self.collection.clear()
+        self.collection.addItem("Toutes les collections", None)
+        for c in LibraryService(self.ctx.con, self.ctx.session).collections():
+            self.collection.addItem(c["name"], c["id"])
+        self.collection.setCurrentIndex(max(0, self.collection.findData(cur)))
+        self.collection.blockSignals(False)
+        self.refresh()
+
+    def refresh(self):
+        selected = self._selected_ids()
+        rows = LibraryService(self.ctx.con, self.ctx.session).list_media(
+            self.filter.text().strip(), self.collection.currentData(), self.status.currentData())
+        self.model.set_rows(rows)
+        self.count.setText(f"{len(rows)} vidéo(s)")
+        for i, r in enumerate(rows):
+            if r["id"] in selected:
+                self.table.selectRow(i)
+                break
+
+    def _selected_ids(self) -> list[int]:
+        return [self.model.rows[i.row()]["id"] for i in self.table.selectionModel().selectedRows()]
+
+    def _selected(self, *_):
+        ids = self._selected_ids()
+        try:
+            self.inspector.load(ids[0] if ids else None)
+        except Exception as exc:
+            show_error(self, exc)
+
+    def _open(self, *_):
+        ids = self._selected_ids()
+        if ids:
+            self.open_media.emit(ids[0], 0, "")
+
+    def _urgent(self):
+        for mid in self._selected_ids():
+            jobq.set_priority(self.ctx.con, mid, True)
+
+    def _reindex(self):
+        lib = LibraryService(self.ctx.con, self.ctx.session)
+        for mid in self._selected_ids():
+            lib.reindex(mid)
+        self.refresh()
+
+    def _remove(self):
+        ids = self._selected_ids()
+        if not ids:
+            return
+        if QMessageBox.question(self, "Retirer", f"Retirer {len(ids)} vidéo(s) de la bibliothèque ?\n"
+                                "Les fichiers vidéo ne sont pas supprimés du disque.") != QMessageBox.Yes:
+            return
+        try:
+            LibraryService(self.ctx.con, self.ctx.session).remove_media(ids)
+        except Exception as exc:
+            show_error(self, exc)
+        self.refresh()
+
+    def _import(self):
+        dlg = ImportDialog(LibraryService(self.ctx.con, self.ctx.session).collections(), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        files, coll, meta = dlg.files, dlg.collection.currentData(), dlg.meta()
+        progress = QProgressDialog("Import en cours…", "Masquer", 0, len(files), self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(300)
+
+        def job(worker):
+            con = self.ctx.new_connection()
+            try:
+                return LibraryService(con, self.ctx.session).import_files(
+                    files, coll, meta, progress=lambda i, n, name: worker.progress.emit(i, n, name))
+            finally:
+                con.close()
+
+        self._worker = Worker(job, self)
+        self._worker.progress.connect(lambda i, n, name: (progress.setValue(i), progress.setLabelText(name)))
+
+        def finished(rep):
+            progress.close()
+            msg = f"{rep.added} vidéo(s) ajoutée(s), {rep.duplicates} doublon(s) ignoré(s)."
+            if rep.errors:
+                msg += f"\n{rep.errors} erreur(s) :\n" + "\n".join(rep.messages[:10])
+            QMessageBox.information(self, "Import terminé", msg + "\n\nL'indexation démarre en arrière-plan.")
+            self.ctx.indexer.start()
+            self.refresh()
+
+        self._worker.done.connect(finished)
+        self._worker.failed.connect(lambda e: (progress.close(), show_error(self, e)))
+        self._worker.start()
