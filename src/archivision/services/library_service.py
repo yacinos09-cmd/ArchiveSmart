@@ -1,0 +1,270 @@
+"""Bibliothèque : volumes (disques), import, métadonnées, tags, transcriptions."""
+from __future__ import annotations
+
+import hashlib
+import os
+import sqlite3
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+from ..infra.db import Tx
+from ..infra.ffmpeg import VIDEO_EXTENSIONS
+from ..indexing import jobs as jobq
+from .auth_service import Session, audit
+from .authorization import PermissionDenied, can_write_media, require, require_media_visible, visible_media_sql
+
+META_FIELDS = ("title", "shot_date", "location", "project", "notes", "collection_id", "sensitive", "language")
+
+
+# ---------- Volumes ----------
+def _windows_volume(root: str) -> tuple[str, str] | None:
+    import ctypes
+
+    serial = ctypes.c_uint32()
+    label = ctypes.create_unicode_buffer(261)
+    fs = ctypes.create_unicode_buffer(261)
+    ok = ctypes.windll.kernel32.GetVolumeInformationW(  # type: ignore[attr-defined]
+        ctypes.c_wchar_p(root), label, 261, ctypes.byref(serial), None, None, fs, 261)
+    if not ok:
+        return None
+    return f"{serial.value:08X}", label.value
+
+
+def volume_of(path: Path) -> tuple[str, str, Path]:
+    """(identifiant stable du volume, libellé, racine de montage actuelle)."""
+    path = path.resolve()
+    if sys.platform == "win32":
+        drive = path.drive
+        if drive.startswith("\\\\"):           # partage réseau \\serveur\partage
+            return f"UNC:{drive.lower()}", drive, Path(drive + "\\")
+        root = drive + "\\"
+        info = _windows_volume(root)
+        if info:
+            return info[0], info[1] or drive, Path(root)
+        return f"DRIVE:{drive.upper()}", drive, Path(root)
+    mount = path
+    while not os.path.ismount(mount) and mount != mount.parent:
+        mount = mount.parent
+    return f"MNT:{mount}", mount.name or str(mount), mount
+
+
+def _available_roots() -> list[Path]:
+    if sys.platform == "win32":
+        import string
+
+        return [Path(f"{c}:\\") for c in string.ascii_uppercase if os.path.exists(f"{c}:\\")]
+    return []
+
+
+def fingerprint(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
+    """Empreinte rapide : taille + BLAKE2b des 4 premiers et 4 derniers Mo (détecte les copies)."""
+    size = path.stat().st_size
+    h = hashlib.blake2b(digest_size=16)
+    h.update(str(size).encode())
+    with path.open("rb") as f:
+        h.update(f.read(chunk))
+        if size > 2 * chunk:
+            f.seek(-chunk, os.SEEK_END)
+            h.update(f.read(chunk))
+    return h.hexdigest()
+
+
+def resolve_media_path(con: sqlite3.Connection, media_id: int) -> Path | None:
+    """Chemin absolu actuel d'une vidéo ; retrouve un disque externe remonté sous une autre lettre."""
+    row = con.execute(
+        """SELECT m.rel_path, v.id AS vid, v.serial, v.last_root FROM media m
+           JOIN volumes v ON v.id=m.volume_id WHERE m.id=?""", (media_id,)).fetchone()
+    if row is None:
+        return None
+    candidate = Path(row["last_root"]) / row["rel_path"]
+    if candidate.exists():
+        return candidate
+    for root in _available_roots():
+        serial, _label, mount = volume_of(root)
+        if serial == row["serial"]:
+            p = mount / row["rel_path"]
+            if p.exists():
+                con.execute("UPDATE volumes SET last_root=?, last_seen=datetime('now') WHERE id=?",
+                            (str(mount), row["vid"]))
+                return p
+    return None
+
+
+@dataclass
+class ImportReport:
+    added: int = 0
+    duplicates: int = 0
+    errors: int = 0
+    messages: list[str] | None = None
+
+
+class LibraryService:
+    def __init__(self, con: sqlite3.Connection, session: Session):
+        self.con = con
+        self.s = session
+
+    # ---------- Import ----------
+    @staticmethod
+    def scan(folder: str | Path) -> list[Path]:
+        out = []
+        for dirpath, dirnames, filenames in os.walk(folder):
+            dirnames[:] = [d for d in dirnames if not d.startswith((".", "$"))]
+            for name in filenames:
+                if Path(name).suffix.lower() in VIDEO_EXTENSIONS and not name.startswith("._"):
+                    out.append(Path(dirpath) / name)
+        return sorted(out)
+
+    def import_files(self, files: list[Path], collection_id: int | None = None, meta: dict | None = None,
+                     progress=None) -> ImportReport:
+        require(self.s, "library.import")
+        rep = ImportReport(messages=[])
+        meta = {k: v for k, v in (meta or {}).items() if k in META_FIELDS and v not in (None, "")}
+        volumes_cache: dict[str, int] = {}
+        for i, f in enumerate(files):
+            if progress:
+                progress(i, len(files), f.name)
+            try:
+                serial, label, mount = volume_of(f)
+                if serial not in volumes_cache:
+                    with Tx(self.con):
+                        self.con.execute(
+                            """INSERT INTO volumes(serial, label, last_root, last_seen)
+                               VALUES (?,?,?,datetime('now'))
+                               ON CONFLICT(serial) DO UPDATE SET last_root=excluded.last_root,
+                               last_seen=excluded.last_seen""", (serial, label, str(mount)))
+                    volumes_cache[serial] = self.con.execute(
+                        "SELECT id FROM volumes WHERE serial=?", (serial,)).fetchone()[0]
+                vid = volumes_cache[serial]
+                rel = str(f.resolve().relative_to(mount))
+                fp = fingerprint(f)
+                if self.con.execute("SELECT 1 FROM media WHERE fingerprint=? OR (volume_id=? AND rel_path=?)",
+                                    (fp, vid, rel)).fetchone():
+                    rep.duplicates += 1
+                    continue
+                with Tx(self.con):
+                    cols = ["volume_id", "rel_path", "file_name", "size_bytes", "fingerprint", "collection_id",
+                            "added_by", "title"] + [k for k in meta if k not in ("collection_id", "title")]
+                    vals = [vid, rel, f.name, f.stat().st_size, fp, collection_id or meta.get("collection_id"),
+                            self.s.user_id, meta.get("title") or f.stem] + \
+                           [meta[k] for k in meta if k not in ("collection_id", "title")]
+                    cur = self.con.execute(
+                        f"INSERT INTO media({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
+                    jobq.enqueue_pipeline(self.con, cur.lastrowid)
+                rep.added += 1
+            except Exception as exc:  # un fichier illisible ne bloque pas l'import
+                rep.errors += 1
+                rep.messages.append(f"{f}: {exc}")
+        with Tx(self.con):
+            audit(self.con, self.s, "library.import", None,
+                  f"ajoutés={rep.added} doublons={rep.duplicates} erreurs={rep.errors}")
+        return rep
+
+    # ---------- Lecture ----------
+    def list_media(self, text: str = "", collection_id: int | None = None, status: str | None = None,
+                   limit: int = 5000) -> list[sqlite3.Row]:
+        require(self.s, "library.view")
+        clause, params = visible_media_sql(self.con, self.s, "m")
+        sql = f"""SELECT m.*, c.name AS collection_name,
+                    (SELECT path FROM thumbnails t WHERE t.media_id=m.id ORDER BY ts_ms LIMIT 1) AS thumb
+                  FROM media m LEFT JOIN collections c ON c.id=m.collection_id WHERE {clause}"""
+        args: list = list(params)
+        if text:
+            sql += """ AND (m.title LIKE ? OR m.file_name LIKE ? OR IFNULL(m.project,'') LIKE ?
+                       OR IFNULL(m.location,'') LIKE ? OR IFNULL(m.notes,'') LIKE ?)"""
+            args += [f"%{text}%"] * 5
+        if collection_id is not None:
+            sql += " AND m.collection_id=?"
+            args.append(collection_id)
+        if status:
+            sql += " AND m.status=?"
+            args.append(status)
+        sql += " ORDER BY m.added_at DESC, m.id DESC LIMIT ?"
+        args.append(limit)
+        return self.con.execute(sql, args).fetchall()
+
+    def get_media(self, media_id: int) -> sqlite3.Row:
+        require_media_visible(self.con, self.s, media_id)
+        return self.con.execute(
+            """SELECT m.*, c.name AS collection_name FROM media m
+               LEFT JOIN collections c ON c.id=m.collection_id WHERE m.id=?""", (media_id,)).fetchone()
+
+    def media_path(self, media_id: int) -> Path | None:
+        require(self.s, "media.play")
+        require_media_visible(self.con, self.s, media_id)
+        return resolve_media_path(self.con, media_id)
+
+    def segments(self, media_id: int) -> list[sqlite3.Row]:
+        require_media_visible(self.con, self.s, media_id)
+        return self.con.execute(
+            "SELECT * FROM transcript_segments WHERE media_id=? ORDER BY start_ms", (media_id,)).fetchall()
+
+    def thumbnails(self, media_id: int) -> list[sqlite3.Row]:
+        require_media_visible(self.con, self.s, media_id)
+        return self.con.execute("SELECT * FROM thumbnails WHERE media_id=? ORDER BY ts_ms", (media_id,)).fetchall()
+
+    def tags(self, media_id: int) -> list[str]:
+        require_media_visible(self.con, self.s, media_id)
+        return [r[0] for r in self.con.execute(
+            "SELECT t.name FROM media_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.media_id=? ORDER BY t.name",
+            (media_id,))]
+
+    # ---------- Écriture ----------
+    def _require_write(self, media_id: int) -> None:
+        if not can_write_media(self.con, self.s, media_id):
+            raise PermissionDenied("meta.edit")
+
+    def update_metadata(self, media_id: int, values: dict) -> None:
+        self._require_write(media_id)
+        values = {k: v for k, v in values.items() if k in META_FIELDS}
+        if not values:
+            return
+        if "sensitive" in values and not self.s.can("media.view_sensitive"):
+            values.pop("sensitive")
+        with Tx(self.con):
+            sets = ", ".join(f"{k}=?" for k in values)
+            self.con.execute(f"UPDATE media SET {sets} WHERE id=?", (*values.values(), media_id))
+            audit(self.con, self.s, "media.meta", str(media_id), ", ".join(values))
+
+    def set_tags(self, media_id: int, names: list[str]) -> None:
+        self._require_write(media_id)
+        names = sorted({n.strip() for n in names if n.strip()}, key=str.lower)
+        with Tx(self.con):
+            self.con.execute("DELETE FROM media_tags WHERE media_id=? AND source='user'", (media_id,))
+            for n in names:
+                self.con.execute("INSERT OR IGNORE INTO tags(name) VALUES (?)", (n,))
+                tid = self.con.execute("SELECT id FROM tags WHERE name=?", (n,)).fetchone()[0]
+                self.con.execute("INSERT OR IGNORE INTO media_tags(media_id, tag_id, source) VALUES (?,?,'user')",
+                                 (media_id, tid))
+
+    def edit_segment(self, segment_id: int, text: str) -> None:
+        require(self.s, "transcript.edit")
+        row = self.con.execute("SELECT media_id, text FROM transcript_segments WHERE id=?", (segment_id,)).fetchone()
+        if row is None:
+            return
+        self._require_write(row["media_id"])
+        with Tx(self.con):
+            self.con.execute("UPDATE transcript_segments SET text=?, edited=1 WHERE id=?", (text.strip(), segment_id))
+            audit(self.con, self.s, "transcript.edit", str(segment_id), f"« {row['text'][:60]} » -> « {text[:60]} »")
+
+    def remove_media(self, media_ids: list[int]) -> None:
+        """Retire de la bibliothèque (le fichier vidéo n'est jamais supprimé du disque)."""
+        require(self.s, "library.delete")
+        with Tx(self.con):
+            for mid in media_ids:
+                thumbs = [r[0] for r in self.con.execute("SELECT path FROM thumbnails WHERE media_id=?", (mid,))]
+                self.con.execute("DELETE FROM media WHERE id=?", (mid,))
+                for t in thumbs:
+                    try:
+                        os.remove(t)
+                    except OSError:
+                        pass
+            audit(self.con, self.s, "library.remove", ",".join(map(str, media_ids)))
+
+    def reindex(self, media_id: int) -> None:
+        require(self.s, "jobs.manage")
+        with Tx(self.con):
+            jobq.enqueue_pipeline(self.con, media_id, reset=True)
+
+    def collections(self) -> list[sqlite3.Row]:
+        return self.con.execute("SELECT * FROM collections ORDER BY name").fetchall()
