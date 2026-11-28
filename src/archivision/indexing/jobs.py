@@ -1,0 +1,109 @@
+"""File d'indexation persistante (table `jobs`)."""
+from __future__ import annotations
+
+import sqlite3
+
+from ..infra.db import Tx
+
+# (étape, ordre pour une même vidéo, priorité de base). Les étapes rapides passent d'abord
+# sur toute la bibliothèque : on peut parcourir une archive importée avant la fin de l'IA.
+PIPELINE: list[tuple[str, int, int]] = [
+    ("probe", 1, 10),
+    ("thumbs", 2, 20),
+    ("transcribe", 3, 50),
+    ("finalize", 9, 60),
+]
+MAX_ATTEMPTS = 3
+STEP_LABELS = {"probe": "Analyse du fichier", "thumbs": "Vignettes", "transcribe": "Transcription",
+               "finalize": "Finalisation"}
+
+
+def enqueue_pipeline(con: sqlite3.Connection, media_id: int, reset: bool = False) -> None:
+    """À appeler dans une transaction."""
+    if reset:
+        con.execute("DELETE FROM jobs WHERE media_id=?", (media_id,))
+        con.execute("UPDATE media SET status='new' WHERE id=?", (media_id,))
+    for step, seq, prio in PIPELINE:
+        con.execute("INSERT OR IGNORE INTO jobs(media_id, step, seq, priority) VALUES (?,?,?,?)",
+                    (media_id, step, seq, prio))
+
+
+def recover_interrupted(con: sqlite3.Connection) -> int:
+    """Au démarrage : les tâches 'running' d'une session interrompue repartent en file."""
+    with Tx(con):
+        return con.execute("UPDATE jobs SET status='queued', progress=0 WHERE status='running'").rowcount
+
+
+def claim_next(con: sqlite3.Connection) -> sqlite3.Row | None:
+    """Prend la prochaine tâche dont les étapes précédentes de la même vidéo sont terminées."""
+    with Tx(con):
+        row = con.execute(
+            """SELECT j.* FROM jobs j
+               WHERE j.status='queued'
+                 AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.media_id=j.media_id AND p.seq<j.seq
+                                 AND p.status<>'done')
+               ORDER BY j.priority, j.id LIMIT 1""").fetchone()
+        if row is None:
+            return None
+        con.execute("UPDATE jobs SET status='running', started_at=datetime('now'), attempts=attempts+1, "
+                    "progress=0, error=NULL WHERE id=?", (row["id"],))
+        con.execute("UPDATE media SET status='indexing' WHERE id=? AND status IN ('new','error')",
+                    (row["media_id"],))
+    return con.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+
+
+def set_progress(con: sqlite3.Connection, job_id: int, progress: float) -> None:
+    con.execute("UPDATE jobs SET progress=? WHERE id=?", (max(0.0, min(1.0, progress)), job_id))
+
+
+def complete(con: sqlite3.Connection, job_id: int) -> None:
+    with Tx(con):
+        con.execute("UPDATE jobs SET status='done', progress=1, finished_at=datetime('now') WHERE id=?", (job_id,))
+
+
+def fail(con: sqlite3.Connection, job_id: int, error: str) -> bool:
+    """Renvoie True si la tâche sera retentée."""
+    with Tx(con):
+        row = con.execute("SELECT attempts, media_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+        retry = row["attempts"] < MAX_ATTEMPTS
+        con.execute("UPDATE jobs SET status=?, error=?, finished_at=datetime('now') WHERE id=?",
+                    ("queued" if retry else "error", error[:2000], job_id))
+        if not retry:
+            con.execute("UPDATE media SET status='error' WHERE id=? AND status<>'missing'", (row["media_id"],))
+    return retry
+
+
+def retry_errors(con: sqlite3.Connection, media_id: int | None = None) -> int:
+    with Tx(con):
+        sql = "UPDATE jobs SET status='queued', attempts=0, error=NULL WHERE status='error'"
+        return con.execute(sql + (" AND media_id=?" if media_id else ""),
+                           (media_id,) if media_id else ()).rowcount
+
+
+def set_priority(con: sqlite3.Connection, media_id: int, urgent: bool) -> None:
+    """Passe toutes les étapes d'une vidéo devant (urgent) ou les remet à leur priorité normale."""
+    with Tx(con):
+        for step, _seq, prio in PIPELINE:
+            con.execute("UPDATE jobs SET priority=? WHERE media_id=? AND step=?",
+                        (prio - 1000 if urgent else prio, media_id, step))
+
+
+def is_paused(con: sqlite3.Connection) -> bool:
+    row = con.execute("SELECT value FROM kv WHERE key='indexer.paused'").fetchone()
+    return bool(row and row[0] == "1")
+
+
+def set_paused(con: sqlite3.Connection, paused: bool) -> None:
+    con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES ('indexer.paused', ?)", ("1" if paused else "0",))
+
+
+def overview(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    return con.execute(
+        """SELECT j.*, m.file_name, m.title, m.duration_ms FROM jobs j JOIN media m ON m.id=j.media_id
+           WHERE j.status IN ('queued','running','error')
+           ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'error' THEN 2 ELSE 1 END, j.priority, j.id
+           LIMIT 2000""").fetchall()
+
+
+def counts(con: sqlite3.Connection) -> dict[str, int]:
+    return {r[0]: r[1] for r in con.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
