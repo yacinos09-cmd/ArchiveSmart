@@ -1,0 +1,130 @@
+"""Fenêtre principale : navigation, barre de recherche unifiée, écrans."""
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from ..indexing import jobs as jobq
+from .admin_view import AdminView
+from .context import AppContext
+from .library_view import LibraryView
+from .player_view import PlayerView
+from .queue_view import QueueView
+from .search_view import SearchView
+from .settings_view import SettingsView
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ctx: AppContext):
+        super().__init__()
+        self.ctx = ctx
+        s = ctx.session
+        self.setWindowTitle(f"ArchiVision — {s.display_name} ({s.role_name})")
+        self.resize(1400, 860)
+
+        central = QWidget()
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.nav = QListWidget()
+        self.nav.setObjectName("nav")
+        self.nav.setFixedWidth(200)
+        outer.addWidget(self.nav)
+
+        main = QWidget()
+        ml = QVBoxLayout(main)
+        self.searchbar = QLineEdit()
+        self.searchbar.setObjectName("searchbar")
+        self.searchbar.setPlaceholderText("Rechercher une phrase dite, un mot, un projet, un lieu…   (Ctrl+K)")
+        self.searchbar.setClearButtonEnabled(True)
+        self.searchbar.returnPressed.connect(self.run_search)
+        self.searchbar.setEnabled(s.can("search.use"))
+        ml.addWidget(self.searchbar)
+        self.stack = QStackedWidget()
+        ml.addWidget(self.stack)
+        outer.addWidget(main, 1)
+        self.setCentralWidget(central)
+
+        self.pages: dict[str, QWidget] = {}
+        self.library = self.search = self.player = None
+        if s.can("library.view"):
+            self.library = LibraryView(ctx)
+            self.library.open_media.connect(self.open_media)
+            self._add("library", "Bibliothèque", self.library)
+        if s.can("search.use"):
+            self.search = SearchView(ctx)
+            self.search.open_media.connect(self.open_media)
+            self._add("search", "Recherche", self.search)
+        if s.can("media.play"):
+            self.player = PlayerView(ctx)
+            self._add("player", "Lecteur", self.player)
+        if s.can("jobs.view"):
+            self._add("queue", "Indexation", QueueView(ctx))
+        if AdminView.visible_for(s):
+            self._add("admin", "Administration", AdminView(ctx))
+        self._add("settings", "Réglages", SettingsView(ctx))
+        self.nav.currentRowChanged.connect(self._switch)
+        self.nav.setCurrentRow(0)
+
+        QShortcut(QKeySequence("Ctrl+K"), self, activated=lambda: (self.searchbar.setFocus(),
+                                                                    self.searchbar.selectAll()))
+        self.status_lbl = QLabel("")
+        self.statusBar().addPermanentWidget(self.status_lbl)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(3000)
+        self._last_counts = None
+        self._tick()
+
+    def _add(self, key, label, widget):
+        self.pages[key] = widget
+        self.stack.addWidget(widget)
+        it = QListWidgetItem(label)
+        it.setData(Qt.UserRole, key)
+        self.nav.addItem(it)
+
+    def _switch(self, row):
+        key = self.nav.item(row).data(Qt.UserRole)
+        page = self.pages[key]
+        self.stack.setCurrentWidget(page)
+        if key == "library":
+            page.reload_collections()
+
+    def show_page(self, key):
+        for i in range(self.nav.count()):
+            if self.nav.item(i).data(Qt.UserRole) == key:
+                self.nav.setCurrentRow(i)
+                return
+
+    def run_search(self):
+        if self.search and self.searchbar.text().strip():
+            self.show_page("search")
+            self.search.run(self.searchbar.text())
+
+    def open_media(self, media_id: int, position_ms: int, query: str):
+        if self.player and self.player.load(media_id, position_ms, query):
+            self.show_page("player")
+            self.player.setFocus()
+
+    def _tick(self):
+        c = jobq.counts(self.ctx.con)
+        waiting = c.get("queued", 0) + c.get("running", 0)
+        paused = jobq.is_paused(self.ctx.con)
+        if waiting and not self.ctx.indexer.is_alive() and not paused:
+            self.ctx.indexer.start()
+        state = "en pause" if paused else ("actif" if self.ctx.indexer.is_alive() else "arrêté")
+        self.status_lbl.setText(f"Indexeur {state} · {waiting} tâche(s) en attente · {c.get('error', 0)} erreur(s)")
+        # rafraîchir la bibliothèque quand des tâches se terminent
+        if self._last_counts is not None and c.get("done", 0) != self._last_counts.get("done", 0) \
+                and self.library and self.stack.currentWidget() is self.library:
+            self.library.refresh()
+        self._last_counts = c
+
+    def closeEvent(self, e):
+        if self.player:
+            self.player.stop()
+        self.timer.stop()
+        self.ctx.indexer.stop(timeout=5)
+        super().closeEvent(e)

@@ -1,0 +1,134 @@
+"""Écran Recherche : résultats horodatés, ouverture au timecode, export CSV."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
+                               QTableView, QVBoxLayout, QWidget)
+
+from ..services.export_service import ExportService
+from ..services.search_service import SearchService
+from .common import HtmlDelegate, fmt_ms, show_error, thumb
+from .context import AppContext
+
+HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>projet:</b>JT · <b>lieu:</b>Djibouti · "
+        "<b>langue:</b>fr · <b>date:</b>2015..2018 · <b>collection:</b>… · <b>tag:</b>…")
+COLS = ["", "Vidéo", "Timecode", "Extrait", "Type"]
+
+
+class HitModel(QAbstractTableModel):
+    def __init__(self):
+        super().__init__()
+        self.hits = []
+
+    def set_hits(self, hits):
+        self.beginResetModel()
+        self.hits = hits
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.hits)
+
+    def columnCount(self, parent=QModelIndex()):
+        return len(COLS)
+
+    def headerData(self, s, o, role=Qt.DisplayRole):
+        return COLS[s] if o == Qt.Horizontal and role == Qt.DisplayRole else None
+
+    def data(self, index, role=Qt.DisplayRole):
+        h = self.hits[index.row()]
+        c = index.column()
+        if role == Qt.DecorationRole and c == 0:
+            return thumb(h.thumb, 112)
+        if role == Qt.DisplayRole:
+            if c == 1:
+                extra = " · ".join(x for x in (h.project, h.shot_date) if x)
+                return f"{h.title}\n{extra}" if extra else h.title
+            if c == 2:
+                if h.kind == "métadonnées":
+                    return "—"
+                rng = f"{fmt_ms(h.start_ms)}"
+                return rng + (f"\n({h.n_hits} passages)" if h.n_hits > 1 else "")
+            if c == 3:
+                return h.snippet
+            if c == 4:
+                return h.kind.capitalize()
+        if role == Qt.ToolTipRole:
+            return h.file_name
+        return None
+
+
+class SearchView(QWidget):
+    open_media = Signal(int, int, str)
+
+    def __init__(self, ctx: AppContext):
+        super().__init__()
+        self.ctx = ctx
+        self.query = ""
+        lay = QVBoxLayout(self)
+        tips = QLabel(HELP)
+        tips.setObjectName("muted")
+        tips.setWordWrap(True)
+        lay.addWidget(tips)
+        bar = QHBoxLayout()
+        self.summary = QLabel("Tapez une recherche dans la barre du haut (Ctrl+K).")
+        self.export_btn = QPushButton("Exporter les résultats (CSV)…")
+        self.export_btn.clicked.connect(self._export)
+        self.export_btn.setVisible(ctx.session.can("export.report"))
+        self.export_btn.setEnabled(False)
+        bar.addWidget(self.summary, 1)
+        bar.addWidget(self.export_btn)
+        lay.addLayout(bar)
+        self.model = HitModel()
+        self.table = QTableView()
+        self.table.setModel(self.model)
+        self.table.setItemDelegateForColumn(3, HtmlDelegate(self.table))
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(70)
+        self.table.setWordWrap(True)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.setColumnWidth(0, 120)
+        self.table.setColumnWidth(1, 240)
+        self.table.setColumnWidth(2, 120)
+        self.table.doubleClicked.connect(self._open)
+        self.table.activated.connect(self._open)
+        lay.addWidget(self.table)
+
+    def run(self, text: str):
+        self.query = text.strip()
+        if not self.query:
+            return
+        try:
+            hits = SearchService(self.ctx.con, self.ctx.session).search(self.query)
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        self.model.set_hits(hits)
+        n_speech = sum(1 for h in hits if h.kind == "parole")
+        n_videos = len({h.media_id for h in hits})
+        self.summary.setText(f"{len(hits)} résultat(s) dans {n_videos} vidéo(s) — {n_speech} passage(s) parlé(s). "
+                             "Entrée ou double-clic : ouvrir au timecode.")
+        self.export_btn.setEnabled(bool(hits))
+        if hits:
+            self.table.selectRow(0)
+            self.table.setFocus()
+
+    def _open(self, index):
+        if not self.ctx.session.can("media.play"):
+            show_error(self, "Votre rôle ne permet pas de lire les vidéos.")
+            return
+        h = self.model.hits[index.row()]
+        self.open_media.emit(h.media_id, max(0, h.start_ms - 1000), self.query)
+
+    def _export(self):
+        dst, _ = QFileDialog.getSaveFileName(self, "Exporter les résultats", "resultats.csv", "CSV (*.csv)")
+        if not dst:
+            return
+        try:
+            ExportService(self.ctx.con, self.ctx.session).results_csv(self.query, self.model.hits, Path(dst))
+        except Exception as exc:
+            show_error(self, exc)
