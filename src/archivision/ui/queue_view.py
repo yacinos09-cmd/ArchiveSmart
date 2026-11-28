@@ -46,6 +46,10 @@ class QueueView(QWidget):
         gauges.addWidget(self.ram)
         gauges.addWidget(self.idx, 1)
         lay.addLayout(gauges)
+        self.status_msg = QLabel("")
+        self.status_msg.setWordWrap(True)
+        self.status_msg.setObjectName("muted")
+        lay.addWidget(self.status_msg)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["Vidéo", "Étape", "État", "Progression", "Durée vidéo", "Erreur"])
@@ -88,6 +92,7 @@ class QueueView(QWidget):
         if c.get("error"):
             txt += f" · {c['error']} erreur(s)"
         self.state.setText(txt)
+        self.status_msg.setText(jobq.get_status(con))
         self.pause_btn.setText("Reprendre" if paused else "Mettre en pause")
         self.cpu.setValue(int(psutil.cpu_percent(None)))
         self.ram.setValue(int(psutil.virtual_memory().percent))

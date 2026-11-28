@@ -115,16 +115,12 @@ class MainWindow(QMainWindow):
         if waiting and not self.ctx.indexer.is_alive() and not paused:
             self.ctx.indexer.start()
         state = "en pause" if paused else ("actif" if self.ctx.indexer.is_alive() else "arrêté")
-        self.status_lbl.setText(f"Indexeur {state} · {waiting} tâche(s) en attente · {c.get('error', 0)} erreur(s)")
+        msg = jobq.get_status(self.ctx.con)
+        extra = f" · {msg[:90]}…" if msg.startswith(("Préparation", "Échec")) else ""
+        self.status_lbl.setText(f"Indexeur {state} · {waiting} tâche(s) en attente · {c.get('error', 0)} erreur(s)"
+                                + extra)
         # rafraîchir la bibliothèque quand des tâches se terminent
         if self._last_counts is not None and c.get("done", 0) != self._last_counts.get("done", 0) \
                 and self.library and self.stack.currentWidget() is self.library:
             self.library.refresh()
         self._last_counts = c
-
-    def closeEvent(self, e):
-        if self.player:
-            self.player.stop()
-        self.timer.stop()
-        self.ctx.indexer.stop(timeout=5)
-        super().closeEvent(e)
