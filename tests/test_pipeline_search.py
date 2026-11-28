@@ -110,3 +110,20 @@ def test_missing_file_marks_media(con, admin, sample_video, tmp_path):
     assert m["status"] == "missing"
     job = con.execute("SELECT * FROM jobs WHERE media_id=? AND step='probe'", (m["id"],)).fetchone()
     assert job["status"] == "error" and "introuvable" in job["error"]
+
+
+def test_queue_shows_one_row_per_video(con, admin, sample_video):
+    lib = LibraryService(con, admin)
+    lib.import_files(lib.scan(sample_video.parent))
+    rows = jobq.overview(con)
+    assert len(rows) == 1 and rows[0]["step"] == "probe"      # 4 étapes en base, 1 ligne affichée
+    assert jobq.video_counts(con) == {"queued": 1}
+    # une transcription en erreur bloque la finalisation : toujours une seule ligne, en erreur
+    con.execute("UPDATE jobs SET status='done' WHERE step IN ('probe','thumbs')")
+    con.execute("UPDATE jobs SET status='error', error='x' WHERE step='transcribe'")
+    rows = jobq.overview(con)
+    assert [(r["step"], r["status"]) for r in rows] == [("transcribe", "error")]
+    assert jobq.video_counts(con) == {"error": 1}
+    jobq.retry_errors(con)
+    index_all()
+    assert jobq.overview(con) == [] and lib.list_media()[0]["status"] == "indexed"

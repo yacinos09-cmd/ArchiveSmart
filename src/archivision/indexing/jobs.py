@@ -107,12 +107,24 @@ def get_status(con: sqlite3.Connection) -> str:
     return row[0] if row and row[0] else ""
 
 
+# Étape « courante » d'une vidéo : la première qui n'est pas terminée (les suivantes l'attendent).
+_CURRENT_STEP = """j.status IN ('queued','running','error')
+           AND NOT EXISTS (SELECT 1 FROM jobs p WHERE p.media_id=j.media_id AND p.seq<j.seq AND p.status<>'done')"""
+
+
 def overview(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Une ligne par vidéo non terminée, sur son étape en cours."""
     return con.execute(
-        """SELECT j.*, m.file_name, m.title, m.duration_ms FROM jobs j JOIN media m ON m.id=j.media_id
-           WHERE j.status IN ('queued','running','error')
+        f"""SELECT j.*, m.file_name, m.title, m.duration_ms FROM jobs j JOIN media m ON m.id=j.media_id
+           WHERE {_CURRENT_STEP}
            ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'error' THEN 2 ELSE 1 END, j.priority, j.id
            LIMIT 2000""").fetchall()
+
+
+def video_counts(con: sqlite3.Connection) -> dict[str, int]:
+    """Nombre de vidéos par état de leur étape en cours : queued, running, error."""
+    return {r[0]: r[1] for r in con.execute(
+        f"SELECT j.status, COUNT(*) FROM jobs j WHERE {_CURRENT_STEP} GROUP BY j.status")}
 
 
 def counts(con: sqlite3.Connection) -> dict[str, int]:

@@ -81,16 +81,16 @@ class QueueView(QWidget):
             return
         con = self.ctx.con
         paused = jobq.is_paused(con)
-        c = jobq.counts(con)
+        c = jobq.video_counts(con)
         waiting = c.get("queued", 0) + c.get("running", 0)
         if paused:
-            txt = f"En pause — {waiting} tâche(s) en attente"
+            txt = f"En pause — {waiting} vidéo(s) en attente"
         elif waiting:
-            txt = f"Indexation en cours — {waiting} tâche(s) restante(s)"
+            txt = f"Indexation en cours — {waiting} vidéo(s) restante(s)"
         else:
             txt = "Tout est indexé"
         if c.get("error"):
-            txt += f" · {c['error']} erreur(s)"
+            txt += f" · {c['error']} vidéo(s) en erreur (bouton « Relancer les erreurs »)"
         self.state.setText(txt)
         self.status_msg.setText(jobq.get_status(con))
         self.pause_btn.setText("Reprendre" if paused else "Mettre en pause")

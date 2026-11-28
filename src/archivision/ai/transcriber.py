@@ -27,6 +27,24 @@ class Segment:
     words: list[Word] = field(default_factory=list)
 
 
+def load_wav_16k_mono(path: str | Path):
+    """Lit le WAV PCM 16 bits mono 16 kHz produit par FFmpeg en tableau float32 [-1, 1].
+
+    On passe ce tableau directement à faster-whisper, sans son décodeur PyAV : faster-whisper 1.2.x
+    appelle av.open(metadata_errors=...), argument supprimé dans PyAV >= 15
+    (« TypeError: open() got an unexpected keyword argument 'metadata_errors' »)."""
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(path), "rb") as w:
+        if w.getsampwidth() != 2 or w.getnchannels() != 1 or w.getframerate() != 16000:
+            raise ValueError(f"WAV inattendu ({w.getnchannels()} canaux, {w.getframerate()} Hz, "
+                             f"{8 * w.getsampwidth()} bits) : 16 kHz mono 16 bits requis.")
+        frames = w.readframes(w.getnframes())
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
+
+
 class Transcriber:
     name = "base"
 
@@ -64,7 +82,7 @@ class WhisperTranscriber(Transcriber):
 
     def transcribe(self, wav_path, duration_ms=None, language=None, on_progress=None):
         segments, info = self.pipe.transcribe(
-            str(wav_path), batch_size=self.batch_size, word_timestamps=True, vad_filter=True,
+            load_wav_16k_mono(wav_path), batch_size=self.batch_size, word_timestamps=True, vad_filter=True,
             language=None if language in (None, "", "auto") else language)
         total = duration_ms or int((info.duration or 0) * 1000) or 1
         for s in segments:
