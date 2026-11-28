@@ -28,6 +28,22 @@ def data_root() -> Path:
     return root
 
 
+def ensure_std_streams() -> None:
+    """Exécutable fenêtré (PyInstaller, console=False) : sys.stdout/sys.stderr valent None.
+    Toute bibliothèque qui y écrit (barres de progression du téléchargement des modèles, avertissements)
+    planterait ; on les redirige vers logs/console.log."""
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    try:
+        stream = open(data_root() / "logs" / "console.log", "a", encoding="utf-8", buffering=1)
+    except OSError:
+        stream = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+
+
 def db_path() -> Path:
     return data_root() / "library.db"
 

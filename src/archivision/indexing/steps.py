@@ -21,18 +21,40 @@ class StepError(RuntimeError):
 class Context:
     """Ressources partagées par les étapes dans le processus d'indexation (modèles chargés une fois)."""
 
-    def __init__(self, settings: Settings, profile: str):
+    def __init__(self, settings: Settings, profile: str, con: sqlite3.Connection | None = None):
         self.settings = settings
         self.profile = profile
+        self.con = con
         self._transcriber = None
+
+    def _status(self, text: str) -> None:
+        if self.con is not None:
+            from .jobs import set_status
+
+            set_status(self.con, text)
 
     @property
     def transcriber(self):
         if self._transcriber is None:
+            from ..ai.hardware import PROFILES
             from ..ai.transcriber import make_transcriber
 
-            self._transcriber = make_transcriber(self.profile, data_root() / "models",
-                                                 self.settings.whisper_model, self.settings.cpu_threads)
+            name = self.settings.whisper_model
+            if name in ("", "auto"):
+                name = PROFILES[self.profile][0]
+            models = data_root() / "models"
+            self._status(f"Préparation du modèle de transcription « {name} » — au premier lancement il est "
+                         f"téléchargé (0,5 à 1,6 Go selon le modèle), cela peut prendre plusieurs minutes…")
+            try:
+                self._transcriber = make_transcriber(self.profile, models, self.settings.whisper_model,
+                                                     self.settings.cpu_threads)
+            except Exception as exc:
+                self._status(f"Échec du chargement du modèle « {name} » : {exc}")
+                raise RuntimeError(
+                    f"Modèle de transcription « {name} » indisponible ({exc}). Vérifiez la connexion Internet "
+                    f"pour le premier téléchargement, ou copiez le modèle dans {models}\\faster-whisper-{name}"
+                ) from exc
+            self._status(f"Modèle de transcription prêt : {self._transcriber.name}")
         return self._transcriber
 
 

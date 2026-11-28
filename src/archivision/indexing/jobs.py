@@ -97,6 +97,16 @@ def set_paused(con: sqlite3.Connection, paused: bool) -> None:
     con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES ('indexer.paused', ?)", ("1" if paused else "0",))
 
 
+def set_status(con: sqlite3.Connection, text: str) -> None:
+    """Message affiché dans l'onglet Indexation et la barre d'état (ex. téléchargement du modèle)."""
+    con.execute("INSERT OR REPLACE INTO kv(key, value) VALUES ('indexer.status', ?)", (text,))
+
+
+def get_status(con: sqlite3.Connection) -> str:
+    row = con.execute("SELECT value FROM kv WHERE key='indexer.status'").fetchone()
+    return row[0] if row and row[0] else ""
+
+
 def overview(con: sqlite3.Connection) -> list[sqlite3.Row]:
     return con.execute(
         """SELECT j.*, m.file_name, m.title, m.duration_ms FROM jobs j JOIN media m ON m.id=j.media_id

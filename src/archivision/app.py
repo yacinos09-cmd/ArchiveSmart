@@ -53,6 +53,9 @@ def selftest() -> int:
 
 
 def main() -> int:
+    from .config import ensure_std_streams
+
+    ensure_std_streams()
     multiprocessing.freeze_support()        # indispensable pour l'exécutable PyInstaller (processus indexeur)
     if "--selftest" in sys.argv:
         return selftest()

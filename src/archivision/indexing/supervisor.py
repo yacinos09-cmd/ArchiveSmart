@@ -16,7 +16,7 @@ from pathlib import Path
 
 import psutil
 
-from ..config import Settings, data_root
+from ..config import Settings, data_root, ensure_std_streams
 from ..infra.db import connect
 from . import jobs as jobq
 from .steps import STEPS, Context, StepError, throttled
@@ -50,6 +50,8 @@ def _limit_threads(n: int) -> None:
 
 def run_indexer(db_file: str, stop_event, idle_sleep: float = 2.0, once: bool = False) -> None:
     """Boucle principale. `once=True` : traite la file puis s'arrête (tests, ligne de commande)."""
+    ensure_std_streams()                                   # processus fils de l'exécutable fenêtré
+    os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     logging.basicConfig(filename=str(data_root() / "logs" / "indexer.log"), level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
     settings = Settings.load()
@@ -63,7 +65,8 @@ def run_indexer(db_file: str, stop_event, idle_sleep: float = 2.0, once: bool = 
     log.info("Indexeur démarré (profil %s, pid %s)", profile, os.getpid())
     con = connect(db_file)
     jobq.recover_interrupted(con)
-    ctx = Context(settings, profile)
+    ctx = Context(settings, profile, con)
+    jobq.set_status(con, f"Indexeur démarré (profil {profile})")
 
     while not stop_event.is_set():
         if jobq.is_paused(con) or (settings.pause_on_battery and _on_battery()):
