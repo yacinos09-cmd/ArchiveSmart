@@ -1,0 +1,33 @@
+[project]
+name = "archivision"
+version = "0.1.0"
+description = "Gestion, indexation et recherche intelligente d'archives vidéo (Windows, 100 % local)"
+requires-python = ">=3.11"
+dependencies = [
+    "PySide6>=6.6",
+    "argon2-cffi>=23.1",
+    "psutil>=5.9",
+    "faster-whisper>=1.1",
+]
+
+[project.optional-dependencies]
+gpu = ["nvidia-ml-py>=12.0"]
+vision = ["sqlite-vec>=0.1.6", "transformers>=4.49", "torch>=2.3", "scenedetect>=0.6.4", "av>=12"]
+dev = ["pytest>=8", "pyinstaller>=6.6"]
+
+[project.scripts]
+archivision = "archivision.app:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+archivision = ["infra/migrations/*.sql", "ui/resources/*.qss"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
