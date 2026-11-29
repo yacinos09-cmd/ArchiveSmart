@@ -107,6 +107,35 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist\ArchiVision\* -DestinationPath "dist\ArchiVision-${{ steps.version.outputs.value }}-portable.zip"
 
+      - name: Pack GPU NVIDIA (cuBLAS 12 + cuDNN 9, requis par CTranslate2)
+        shell: pwsh
+        run: |
+          pip install --no-deps --target gpu-tmp "nvidia-cublas-cu12<13" "nvidia-cudnn-cu12==9.*"
+          New-Item -ItemType Directory -Force gpu-pack\cuda | Out-Null
+          Get-ChildItem gpu-tmp\nvidia -Recurse -Filter *.dll | Copy-Item -Destination gpu-pack\cuda\
+          Get-ChildItem gpu-pack\cuda | ForEach-Object { "{0,-40} {1,8:N0} Mo" -f $_.Name, ($_.Length / 1MB) }
+          # Vérifie que les DLL attendues par ArchiVision se chargent
+          python -c "import os, ctypes; os.add_dll_directory(os.path.abspath(r'gpu-pack\cuda')); [ctypes.WinDLL(d) for d in ('cublas64_12.dll', 'cublasLt64_12.dll', 'cudnn64_9.dll')]; print('DLL CUDA OK')"
+          if ($LASTEXITCODE -ne 0) { throw "Pack GPU incomplet" }
+          $txt = @(
+            "Pack GPU NVIDIA pour ArchiVision (cuBLAS 12 + cuDNN 9).",
+            "",
+            "Installation : decompressez ce zip dans C:\ProgramData\ArchiVision\",
+            "afin d'obtenir le dossier C:\ProgramData\ArchiVision\cuda\ (contenant cublas64_12.dll, cudnn64_9.dll...).",
+            "Redemarrez ArchiVision : la transcription utilise alors la carte NVIDIA.",
+            "Prerequis : pilote NVIDIA recent (version 527 ou plus).",
+            "Bibliotheques NVIDIA redistribuees selon leurs licences (CUDA Toolkit EULA, cuDNN SLA)."
+          )
+          $txt | Out-File gpu-pack\LISEZMOI.txt -Encoding utf8
+          7z a -tzip -mx=5 "dist\ArchiVision-pack-GPU-CUDA12.zip" ".\gpu-pack\*" | Out-Null
+          "{0:N0} Mo" -f ((Get-Item dist\ArchiVision-pack-GPU-CUDA12.zip).Length / 1MB)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArchiVision-pack-GPU-CUDA12
+          path: dist/ArchiVision-pack-GPU-CUDA12.zip
+          compression-level: 0
+
       - uses: actions/upload-artifact@v4
         with:
           name: ArchiVision-${{ steps.version.outputs.value }}-installeur
@@ -124,4 +153,5 @@ jobs:
           files: |
             dist/installer/*.exe
             dist/ArchiVision-*-portable.zip
+            dist/ArchiVision-pack-GPU-CUDA12.zip
           generate_release_notes: true
