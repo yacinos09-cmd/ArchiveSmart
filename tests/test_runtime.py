@@ -104,3 +104,32 @@ def test_cuda_error_during_transcription_retries_on_cpu(con, admin, sample_video
     ctx._transcriber = BrokenGpu()
     with pytest.raises(RuntimeError, match="cublas"):
         step_transcribe(con, mid, ctx, lambda p: None)
+
+
+def test_offline_uses_already_downloaded_model(tmp_path, monkeypatch):
+    """Profil CPU (modèle « small ») hors ligne, mais « large-v3-turbo » déjà téléchargé : on l'utilise."""
+    import faster_whisper
+
+    from archivision.ai import transcriber as tr
+
+    calls = []
+
+    class FakeModel:
+        def __init__(self, ref, device, compute_type, cpu_threads, download_root, local_files_only):
+            calls.append((ref, local_files_only))
+            if ref != "large-v3-turbo":
+                raise OSError("Got: ConnectError: [Errno 11001] getaddrinfo failed")
+            self.ref = ref
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", FakeModel)
+    monkeypatch.setattr(faster_whisper, "BatchedInferencePipeline", lambda model: model)
+    t = tr.WhisperTranscriber("cpu", tmp_path, "auto")
+    assert t.name.startswith("faster-whisper/large-v3-turbo/")
+    assert calls[0] == ("small", True) and ("large-v3-turbo", True) in calls
+    assert all(local for _, local in calls)                      # aucun téléchargement tenté
+
+    # modèle choisi explicitement et absent : téléchargement, et l'erreur réseau remonte telle quelle
+    calls.clear()
+    with pytest.raises(OSError, match="getaddrinfo"):
+        tr.WhisperTranscriber("cpu", tmp_path, "small")
+    assert calls == [("small", True), ("small", False)]

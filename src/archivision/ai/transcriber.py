@@ -45,6 +45,38 @@ def load_wav_16k_mono(path: str | Path):
     return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0
 
 
+# Du plus précis au plus léger : en mode automatique, un modèle déjà présent sur le disque est préféré
+# à un téléchargement (poste hors ligne, réseau filtré).
+MODEL_ORDER = ("large-v3-turbo", "medium", "small", "base")
+
+
+def _is_network_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(k in text for k in ("connecterror", "connectionerror", "getaddrinfo", "timed out", "internet",
+                                   "offline", "snapshot folder", "localentrynotfound"))
+
+
+def _load_model(name: str, auto: bool, device: str, compute_type: str, cpu_threads: int, models_dir: Path):
+    """Charge `name` depuis le disque si possible ; en mode auto, sinon un autre modèle déjà téléchargé ;
+    en dernier recours, télécharge `name`. Renvoie (modèle, nom réellement utilisé)."""
+    from faster_whisper import WhisperModel
+
+    def open_(ref: str, local_only: bool):
+        return WhisperModel(ref, device=device, compute_type=compute_type, cpu_threads=cpu_threads,
+                            download_root=str(models_dir), local_files_only=local_only)
+
+    candidates = [name] + ([m for m in MODEL_ORDER if m != name] if auto else [])
+    for cand in candidates:
+        folder = models_dir / f"faster-whisper-{cand}"          # copie manuelle (installation hors ligne)
+        try:
+            if folder.exists():
+                return open_(str(folder), True), cand
+            return open_(cand, True), cand                       # cache de téléchargement
+        except Exception:
+            continue
+    return open_(name, False), name                              # téléchargement
+
+
 class Transcriber:
     name = "base"
 
@@ -59,25 +91,21 @@ class WhisperTranscriber(Transcriber):
     ou lus depuis `models_dir/faster-whisper-<nom>` pour une installation hors ligne."""
 
     def __init__(self, profile: str, models_dir: Path, model_name: str = "auto", cpu_threads: int = 4):
-        from faster_whisper import BatchedInferencePipeline, WhisperModel
+        from faster_whisper import BatchedInferencePipeline
 
         default_model, device, compute_type, self.batch_size = PROFILES[profile]
-        name = default_model if model_name in ("", "auto") else model_name
-        local = models_dir / f"faster-whisper-{name}"
-        model_ref = str(local) if local.exists() else name
-        self.name = f"faster-whisper/{name}/{compute_type}"
+        auto = model_name in ("", "auto")
+        name = default_model if auto else model_name
         try:
-            model = WhisperModel(model_ref, device=device, compute_type=compute_type,
-                                 cpu_threads=cpu_threads, download_root=str(models_dir))
-        except Exception:
-            if device != "cuda":
+            model, used = _load_model(name, auto, device, compute_type, cpu_threads, models_dir)
+            self.name = f"faster-whisper/{used}/{compute_type}"
+        except Exception as exc:
+            if device != "cuda" or _is_network_error(exc):
                 raise
             # Repli CPU : pilote CUDA absent, cuDNN manquant, VRAM insuffisante...
             fallback, _, ctype, self.batch_size = PROFILES["cpu"]
-            name = fallback if model_name in ("", "auto") else model_name
-            model = WhisperModel(name, device="cpu", compute_type=ctype, cpu_threads=cpu_threads,
-                                 download_root=str(models_dir))
-            self.name = f"faster-whisper/{name}/{ctype} (repli CPU)"
+            model, used = _load_model(fallback if auto else model_name, auto, "cpu", ctype, cpu_threads, models_dir)
+            self.name = f"faster-whisper/{used}/{ctype} (repli CPU)"
         self.pipe = BatchedInferencePipeline(model=model)
 
     def transcribe(self, wav_path, duration_ms=None, language=None, on_progress=None):
