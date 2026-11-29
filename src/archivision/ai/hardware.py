@@ -26,9 +26,10 @@ def register_cuda_dlls() -> None:
 
     if sys.platform != "win32":
         return
-    from ..config import app_dir
+    from ..config import app_dir, data_root
 
-    candidates = [app_dir() / "cuda"]
+    # « pack GPU » décompressé à côté de l'exécutable ou dans C:\ProgramData\ArchiVision\cuda
+    candidates = [app_dir() / "cuda", data_root() / "cuda"]
     try:
         import nvidia  # paquet d'espace de noms des roues NVIDIA
 
@@ -82,12 +83,45 @@ def detect_profile() -> str:
     return "gpu_light" if vram >= 4 else "cpu"
 
 
+CUDA_DLLS = ("cublas64_12.dll", "cublasLt64_12.dll", "cudnn64_9.dll")
+GPU_PACK_HINT = ("Pour utiliser la carte NVIDIA, téléchargez « ArchiVision-pack-GPU-CUDA12 » (onglet Actions "
+                 "ou Releases du projet) et décompressez son dossier « cuda » dans C:\\ProgramData\\ArchiVision\\.")
+
+
+def missing_cuda_dlls() -> list[str]:
+    """Bibliothèques NVIDIA (cuBLAS, cuDNN 9) nécessaires à CTranslate2 sur GPU et introuvables (Windows)."""
+    import sys
+
+    if sys.platform != "win32":
+        return []
+    import ctypes
+
+    register_cuda_dlls()
+    missing = []
+    for dll in CUDA_DLLS:
+        try:
+            ctypes.WinDLL(dll)
+        except OSError:
+            missing.append(dll)
+    return missing
+
+
+def gpu_blocker() -> str | None:
+    """Raison pour laquelle un GPU NVIDIA présent ne peut pas servir, ou None."""
+    if cuda_devices() == 0:
+        return None
+    missing = missing_cuda_dlls()
+    if missing:
+        return f"GPU NVIDIA détecté mais bibliothèques CUDA absentes ({', '.join(missing)}). {GPU_PACK_HINT}"
+    return None
+
+
 def resolve_profile(setting: str) -> str:
-    if setting in PROFILES:
-        if setting != "cpu" and cuda_devices() == 0:
-            return "cpu"  # repli propre si le GPU n'est plus disponible
-        return setting
-    return detect_profile()
+    """Profil réellement utilisable : repli propre sur le processeur si le GPU ne peut pas servir."""
+    profile = setting if setting in PROFILES else detect_profile()
+    if profile != "cpu" and (cuda_devices() == 0 or gpu_blocker()):
+        return "cpu"
+    return profile
 
 
 def system_summary() -> dict:
@@ -96,5 +130,6 @@ def system_summary() -> dict:
         "cpu_count": os.cpu_count(),
         "ram_total_gb": round(vm.total / 2**30, 1),
         "gpu": gpu_info(),
+        "gpu_blocker": gpu_blocker(),
         "profile": detect_profile(),
     }

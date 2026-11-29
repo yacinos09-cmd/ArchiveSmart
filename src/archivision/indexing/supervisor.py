@@ -58,15 +58,19 @@ def run_indexer(db_file: str, stop_event, idle_sleep: float = 2.0, once: bool = 
     _limit_threads(settings.cpu_threads)
     if settings.low_priority:
         _lower_priority()
-    from ..ai.hardware import register_cuda_dlls, resolve_profile
+    from ..ai.hardware import gpu_blocker, register_cuda_dlls, resolve_profile
 
     register_cuda_dlls()
     profile = resolve_profile(settings.hardware_profile)
+    blocker = gpu_blocker() if profile == "cpu" and settings.hardware_profile != "cpu" else None
     log.info("Indexeur démarré (profil %s, pid %s)", profile, os.getpid())
     con = connect(db_file)
     jobq.recover_interrupted(con)
     ctx = Context(settings, profile, con)
-    jobq.set_status(con, f"Indexeur démarré (profil {profile})")
+    jobq.set_status(con, f"Indexeur démarré (profil {profile})"
+                    + (f" — {blocker} En attendant, la transcription utilise le processeur." if blocker else ""))
+    if blocker:
+        log.warning(blocker)
 
     while not stop_event.is_set():
         if jobq.is_paused(con) or (settings.pause_on_battery and _on_battery()):

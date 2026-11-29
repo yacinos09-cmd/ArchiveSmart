@@ -1,6 +1,7 @@
 """Étapes du pipeline d'indexation. Chaque étape est idempotente : relancée, elle remplace ses résultats."""
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 import time
@@ -26,6 +27,7 @@ class Context:
         self.profile = profile
         self.con = con
         self._transcriber = None
+        self._fallback_note = ""
 
     def _status(self, text: str) -> None:
         if self.con is not None:
@@ -54,8 +56,25 @@ class Context:
                     f"Modèle de transcription « {name} » indisponible ({exc}). Vérifiez la connexion Internet "
                     f"pour le premier téléchargement, ou copiez le modèle dans {models}\\faster-whisper-{name}"
                 ) from exc
-            self._status(f"Modèle de transcription prêt : {self._transcriber.name}")
+            self._status(f"Modèle de transcription prêt : {self._transcriber.name}" + self._fallback_note)
         return self._transcriber
+
+    def fall_back_to_cpu(self, reason: str) -> bool:
+        """Erreur GPU pendant l'inférence (DLL CUDA manquante, mémoire vidéo saturée…) : on repasse sur le
+        processeur pour toute la suite de la session. Renvoie False si l'on était déjà sur processeur."""
+        if self.profile == "cpu":
+            return False
+        from ..ai.hardware import GPU_PACK_HINT
+
+        self.profile = "cpu"
+        self._transcriber = None
+        self._fallback_note = (f" — GPU inutilisable ({reason[:160]}), transcription sur le processeur. "
+                               f"{GPU_PACK_HINT}")
+        self._status("Bascule sur le processeur" + self._fallback_note)
+        return True
+
+
+_GPU_ERROR = re.compile(r"cublas|cudnn|cuda|out of memory", re.IGNORECASE)
 
 
 def _media(con: sqlite3.Connection, media_id: int) -> sqlite3.Row:
@@ -133,17 +152,28 @@ def step_transcribe(con, media_id, ctx, progress):
             return
         lang = None if ctx.settings.language == "auto" else ctx.settings.language
         langs = Counter()
-        for seg in ctx.transcriber.transcribe(wav, m["duration_ms"], lang,
-                                              on_progress=lambda p: progress(0.02 + 0.98 * p)):
-            langs[seg.lang] += 1
-            with Tx(con):
-                cur = con.execute(
-                    "INSERT INTO transcript_segments(media_id, start_ms, end_ms, lang, text, confidence) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (media_id, seg.start_ms, seg.end_ms, seg.lang, seg.text, seg.confidence))
-                con.executemany(
-                    "INSERT INTO transcript_words(segment_id, start_ms, end_ms, word, prob) VALUES (?,?,?,?,?)",
-                    [(cur.lastrowid, w.start_ms, w.end_ms, w.word, w.prob) for w in seg.words])
+        while True:
+            try:
+                for seg in ctx.transcriber.transcribe(wav, m["duration_ms"], lang,
+                                                      on_progress=lambda p: progress(0.02 + 0.98 * p)):
+                    langs[seg.lang] += 1
+                    with Tx(con):
+                        cur = con.execute(
+                            "INSERT INTO transcript_segments(media_id, start_ms, end_ms, lang, text, confidence) "
+                            "VALUES (?,?,?,?,?,?)",
+                            (media_id, seg.start_ms, seg.end_ms, seg.lang, seg.text, seg.confidence))
+                        con.executemany(
+                            "INSERT INTO transcript_words(segment_id, start_ms, end_ms, word, prob) "
+                            "VALUES (?,?,?,?,?)",
+                            [(cur.lastrowid, w.start_ms, w.end_ms, w.word, w.prob) for w in seg.words])
+                break
+            except Exception as exc:
+                if not (_GPU_ERROR.search(str(exc)) and ctx.fall_back_to_cpu(str(exc))):
+                    raise
+                # on recommence la vidéo sur processeur (segments partiels effacés)
+                langs.clear()
+                with Tx(con):
+                    con.execute("DELETE FROM transcript_segments WHERE media_id=? AND edited=0", (media_id,))
         if langs:
             with Tx(con):
                 con.execute("UPDATE media SET language=COALESCE(language, ?) WHERE id=?",

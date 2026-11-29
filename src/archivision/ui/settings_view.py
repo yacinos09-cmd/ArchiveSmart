@@ -43,6 +43,8 @@ class SettingsView(QWidget):
         if gpu:
             vram = f", {gpu['vram_total_gb']:.1f} Go de VRAM" if gpu.get("vram_total_gb") else ""
             gpu_txt = f"{gpu['name']}{vram}"
+            if info.get("gpu_blocker"):
+                gpu_txt += " — inutilisable pour l'instant : bibliothèques CUDA absentes (voir pack GPU)"
         hl.addRow("GPU", QLabel(gpu_txt))
         hl.addRow("Données", QLabel(str(data_root())))
         lay.addWidget(hw)

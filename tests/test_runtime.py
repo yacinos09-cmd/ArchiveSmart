@@ -62,3 +62,45 @@ def test_wav_loader_bypasses_pyav(home, tmp_path):
 
     import faster_whisper.transcribe as fwt
     assert "if not isinstance(audio, np.ndarray)" in inspect.getsource(fwt)
+
+
+def test_gpu_without_cuda_dlls_falls_back_to_cpu(monkeypatch):
+    import archivision.ai.hardware as hw
+    monkeypatch.setattr(hw, "cuda_devices", lambda: 1)
+    monkeypatch.setattr(hw, "missing_cuda_dlls", lambda: ["cublas64_12.dll"])
+    assert hw.resolve_profile("gpu_comfort") == "cpu"
+    assert hw.resolve_profile("auto") in ("cpu",)
+    assert "pack-GPU" in hw.gpu_blocker()
+    monkeypatch.setattr(hw, "missing_cuda_dlls", lambda: [])
+    monkeypatch.setattr(hw, "gpu_info", lambda: {"name": "RTX", "vram_total_gb": 12, "vram_free_gb": 11})
+    assert hw.resolve_profile("auto") == "gpu_comfort"
+
+
+def test_cuda_error_during_transcription_retries_on_cpu(con, admin, sample_video):
+    """« Library cublas64_12.dll is not found » apparaît au premier calcul GPU : bascule et reprise sur CPU."""
+    from archivision.ai.transcriber import FakeTranscriber
+    from archivision.indexing.steps import step_probe, step_transcribe
+    from archivision.services.library_service import LibraryService
+
+    class BrokenGpu(FakeTranscriber):
+        name = "gpu"
+
+        def transcribe(self, *a, **k):
+            yield from list(super().transcribe(*a, **k))[:1]      # un segment écrit avant la panne
+            raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+
+    lib = LibraryService(con, admin)
+    lib.import_files(lib.scan(sample_video.parent))
+    mid = lib.list_media()[0]["id"]
+    ctx = Context(Settings(), "gpu_light", con)
+    ctx._transcriber = BrokenGpu()
+    step_probe(con, mid, ctx, lambda p: None)
+    step_transcribe(con, mid, ctx, lambda p: None)
+    assert ctx.profile == "cpu"
+    assert "processeur" in jobq.get_status(con)
+    starts = [s["start_ms"] for s in lib.segments(mid)]
+    assert starts == [0, 5000, 10000]                           # pas de doublon du segment partiel
+    # sur processeur, une erreur n'est plus « avalée »
+    ctx._transcriber = BrokenGpu()
+    with pytest.raises(RuntimeError, match="cublas"):
+        step_transcribe(con, mid, ctx, lambda p: None)
