@@ -9,3 +9,4 @@ vendor/models/*.onnx
 .pytest_cache/
 vendor/ffmpeg/ffmpeg
 vendor/ffmpeg/ffprobe
+logs-macos/
