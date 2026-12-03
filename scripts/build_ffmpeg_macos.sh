@@ -7,6 +7,7 @@ set -euo pipefail
 VERSION="${FFMPEG_VERSION:-8.0.1}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/vendor/ffmpeg}"
+mkdir -p "$OUT" && OUT="$(cd "$OUT" && pwd)"      # chemin absolu : le script change ensuite de dossier
 WORK="$(mktemp -d)"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 if [ -n "${GITHUB_ACTIONS:-}" ]; then          # échec visible sur la page publique du run
