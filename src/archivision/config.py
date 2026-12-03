@@ -68,7 +68,7 @@ class Settings:
     analyze_scenes_default: bool = False    # phase 2 : options pré-cochées à l'import
     analyze_faces_default: bool = False
     frame_every_s: int = 2                  # une image analysée toutes les N secondes
-    visual_threshold: float = 0.06          # similarité SigLIP minimale pour un résultat « image »
+    visual_threshold: float = 0.07          # similarité SigLIP minimale (calibrée en CI : bonnes images ≥ 0,075)
     face_threshold: float = 0.40            # similarité SFace minimale (OpenCV conseille 0,363)
     extra: dict = field(default_factory=dict)
 
