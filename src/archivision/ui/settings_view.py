@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QLabel, QMessageBox, QPushButton,
-                               QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QLabel, QMessageBox,
+                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..ai.hardware import PROFILE_LABELS, system_summary
 from ..config import Settings, data_root
@@ -76,6 +76,26 @@ class SettingsView(QWidget):
         fl.addRow("Une vignette toutes les", self.thumbs)
         fl.addRow("", self.low)
         fl.addRow("", self.battery)
+        self.scenes_default = QCheckBox("Analyse visuelle (objets, lieux, scènes) cochée par défaut à l'import")
+        self.faces_default = QCheckBox("Détection des visages (personnalités) cochée par défaut à l'import")
+        self.frame_every = QSpinBox()
+        self.frame_every.setRange(1, 30)
+        self.frame_every.setSuffix(" s")
+        self.visual_thr = QDoubleSpinBox()
+        self.visual_thr.setRange(0.0, 0.30)
+        self.visual_thr.setSingleStep(0.01)
+        self.visual_thr.setDecimals(3)
+        self.visual_thr.setToolTip("Score SigLIP minimal d'un résultat « image ». Plus haut : moins de résultats.")
+        self.face_thr = QDoubleSpinBox()
+        self.face_thr.setRange(0.25, 0.90)
+        self.face_thr.setSingleStep(0.05)
+        self.face_thr.setDecimals(2)
+        self.face_thr.setToolTip("Ressemblance minimale d'un visage (0,36 conseillé par OpenCV).")
+        fl.addRow("Analyse des images", self.scenes_default)
+        fl.addRow("", self.faces_default)
+        fl.addRow("Une image analysée toutes les", self.frame_every)
+        fl.addRow("Seuil recherche visuelle", self.visual_thr)
+        fl.addRow("Seuil ressemblance visages", self.face_thr)
         save = set_primary(QPushButton("Enregistrer et redémarrer l'indexeur"))
         save.clicked.connect(self.save)
         fl.addRow("", save)
@@ -89,6 +109,11 @@ class SettingsView(QWidget):
         self.thumbs.setValue(s.thumbs_every_s)
         self.low.setChecked(s.low_priority)
         self.battery.setChecked(s.pause_on_battery)
+        self.scenes_default.setChecked(s.analyze_scenes_default)
+        self.faces_default.setChecked(s.analyze_faces_default)
+        self.frame_every.setValue(s.frame_every_s)
+        self.visual_thr.setValue(s.visual_threshold)
+        self.face_thr.setValue(s.face_threshold)
         self.box.setEnabled(ctx.session.can("settings.hardware"))
 
     def save(self):
@@ -100,6 +125,11 @@ class SettingsView(QWidget):
         s.thumbs_every_s = self.thumbs.value()
         s.low_priority = self.low.isChecked()
         s.pause_on_battery = self.battery.isChecked()
+        s.analyze_scenes_default = self.scenes_default.isChecked()
+        s.analyze_faces_default = self.faces_default.isChecked()
+        s.frame_every_s = self.frame_every.value()
+        s.visual_threshold = round(self.visual_thr.value(), 3)
+        s.face_threshold = round(self.face_thr.value(), 2)
         try:
             s.save()
             self.ctx.indexer.restart()
