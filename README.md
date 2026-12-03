@@ -2,7 +2,10 @@
 
 [![Build Windows](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml)
 
-Logiciel Windows de gestion, d'indexation et de recherche dans des archives vidéo, 100 % local.
+Logiciel de gestion, d'indexation et de recherche dans des archives vidéo, 100 % local,
+pour **Windows 10/11** et **macOS 13 ou plus récent** (Apple Silicon et Intel), avec les mêmes fonctionnalités.
+
+[![Build macOS](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-macos.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-macos.yml)
 
 ## Télécharger l'exécutable
 
@@ -12,6 +15,25 @@ GitHub compile automatiquement l'application à chaque modification :
   `ArchiVision-x.y.z-installeur` (installeur `.exe`) ou `ArchiVision-x.y.z-portable` (dossier zippé, sans installation).
 - **Version publiée** : créez un tag (`git tag v0.1.0 && git push --tags`, ou bouton *Releases → Draft a new release*
   avec un tag `v0.1.0`) : l'installeur est alors attaché à la Release.
+
+### macOS
+
+- **Télécharger** : onglet **Actions** → dernier run « Build macOS » réussi → **Artifacts** :
+  `ArchiVision-x.y.z-macOS-AppleSilicon` (Mac M1, M2, M3, M4…) ou `ArchiVision-x.y.z-macOS-Intel`.
+  (Menu Pomme → *À propos de ce Mac* : « Puce Apple » = Apple Silicon, « Processeur Intel » = Intel.)
+- **Installer** : ouvrir le `.dmg`, glisser *ArchiVision* dans *Applications*.
+- **Premier lancement** : l'application n'est pas encore signée par un certificat Apple Developer, macOS la
+  bloque donc la première fois. Double-cliquez une fois sur ArchiVision (message « non ouvert »), puis
+  *Réglages Système → Confidentialité et sécurité* → en bas, *Ouvrir quand même* → confirmez avec votre mot de
+  passe. Les lancements suivants sont normaux. (Alternative dans Terminal :
+  `xattr -dr com.apple.quarantine /Applications/ArchiVision.app`.)
+- **Données** : `/Users/Shared/ArchiVision` (partagé par tous les comptes du Mac), même contenu que
+  `C:\ProgramData\ArchiVision` sous Windows. Disques externes reconnus par leur identifiant (UUID), même renommés.
+- **Différences** : pas de CUDA sur Mac, la transcription et l'analyse des images tournent sur le processeur ;
+  l'export précis utilise l'encodeur matériel VideoToolbox.
+  Raccourci de recherche : ⌘K.
+- **Développement** : `scripts/setup_dev.sh` puis `scripts/run.sh` ; `scripts/build_macos.sh` produit le `.dmg`.
+  FFmpeg est compilé depuis les sources officielles en LGPL par `scripts/build_ffmpeg_macos.sh`.
 
 ## Ce que fait cette version
 
@@ -98,7 +120,7 @@ python -m pytest -q
 
 | Emplacement | Contenu |
 | --- | --- |
-| `C:\ProgramData\ArchiVision\library.db` | Base SQLite (WAL) : vidéos, transcriptions, comptes, audit |
+| `C:\ProgramData\ArchiVision\library.db` (Mac : `/Users/Shared/ArchiVision/library.db`) | Base SQLite (WAL) : vidéos, transcriptions, comptes, audit |
 | `…\cache\thumbs\` | Vignettes |
 | `…\models\` | Modèles IA (Whisper, SigLIP 2) |
 | `…\persons\` | Photos de référence des personnalités |
