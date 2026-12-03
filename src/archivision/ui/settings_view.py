@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QLabel, QMessageBox,
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
@@ -37,9 +38,10 @@ class SettingsView(QWidget):
         gpu = info["gpu"]
         hw = QGroupBox("Matériel détecté")
         hl = QFormLayout(hw)
-        hl.addRow("Processeur", QLabel(f"{info['cpu_count']} cœurs logiques"))
+        hl.addRow("Processeur", QLabel(f"{info['machine']} — {info['cpu_count']} cœurs logiques"))
         hl.addRow("Mémoire", QLabel(f"{info['ram_total_gb']} Go"))
-        gpu_txt = "Aucun GPU NVIDIA/CUDA détecté : indexation sur processeur"
+        gpu_txt = ("macOS : transcription et analyse des images sur le processeur (CUDA n'existe pas sur Mac)"
+                   if sys.platform == "darwin" else "Aucun GPU NVIDIA/CUDA détecté : indexation sur processeur")
         if gpu:
             vram = f", {gpu['vram_total_gb']:.1f} Go de VRAM" if gpu.get("vram_total_gb") else ""
             gpu_txt = f"{gpu['name']}{vram}"
@@ -55,7 +57,8 @@ class SettingsView(QWidget):
         self.profile = QComboBox()
         self.profile.addItem(f"Automatique (recommandé : {PROFILE_LABELS[info['profile']]})", "auto")
         for k, v in PROFILE_LABELS.items():
-            self.profile.addItem(v, k)
+            if sys.platform != "darwin" or k == "cpu":       # pas de profil GPU NVIDIA sur Mac
+                self.profile.addItem(v, k)
         self.model = QComboBox()
         for k, v in MODELS:
             self.model.addItem(v, k)

@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHB
 
 from ..services.export_service import ExportService
 from ..services.search_service import SearchService
-from .common import HtmlDelegate, fmt_ms, show_error, thumb
+from .common import SEARCH_SHORTCUT, HtmlDelegate, fmt_ms, show_error, thumb
 from .context import AppContext
 
 HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>dit:</b> parole seule · "
@@ -74,7 +74,7 @@ class SearchView(QWidget):
         tips.setWordWrap(True)
         lay.addWidget(tips)
         bar = QHBoxLayout()
-        self.summary = QLabel("Tapez une recherche dans la barre du haut (Ctrl+K).")
+        self.summary = QLabel(f"Tapez une recherche dans la barre du haut ({SEARCH_SHORTCUT}).")
         self.summary.setWordWrap(True)
         self.export_btn = QPushButton("Exporter les résultats (CSV)…")
         self.export_btn.clicked.connect(self._export)
