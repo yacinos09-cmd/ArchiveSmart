@@ -9,6 +9,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/vendor/ffmpeg}"
 WORK="$(mktemp -d)"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+if [ -n "${GITHUB_ACTIONS:-}" ]; then          # échec visible sur la page publique du run
+  trap 'echo "::error title=Compilation FFmpeg macOS::échec ligne $LINENO : $BASH_COMMAND"' ERR
+fi
 
 cd "$WORK"
 echo "FFmpeg $VERSION ($(uname -m)), macOS minimum $MACOSX_DEPLOYMENT_TARGET"
@@ -27,7 +30,7 @@ fi
 # --disable-autodetect : aucune bibliothèque Homebrew n'est liée par accident ; on n'active que des
 # composants fournis par macOS. Les décodeurs natifs de FFmpeg couvrent H.264, HEVC, ProRes, DNxHD,
 # MPEG-2, DV, AAC, PCM… ; VideoToolbox accélère H.264/HEVC/ProRes.
-./configure \
+if ! ./configure \
   --prefix="$WORK/install" \
   --disable-gpl --disable-nonfree \
   --disable-autodetect \
@@ -37,7 +40,14 @@ fi
   --disable-doc --disable-ffplay --disable-debug --disable-network \
   --extra-cflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
   --extra-ldflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
-  "${EXTRA[@]}"
+  ${EXTRA[@]+"${EXTRA[@]}"}; then           # (syntaxe compatible avec le bash 3.2 de macOS)
+  echo "Échec de ./configure :" >&2
+  tail -40 ffbuild/config.log >&2 || true
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::error title=FFmpeg configure en échec::$(tail -25 ffbuild/config.log | awk '{printf "%s%%0A", $0}')"
+  fi
+  exit 1
+fi
 make -j"$(sysctl -n hw.ncpu)"
 
 mkdir -p "$OUT"
@@ -47,7 +57,7 @@ echo "FFmpeg $VERSION — LGPL 2.1 — source : https://ffmpeg.org/releases/ffmp
   > "$OUT/SOURCE-FFmpeg.txt"
 
 # Vérifications : licence et absence de dépendance hors système
-"$OUT/ffmpeg" -hide_banner -version | head -3
+"$OUT/ffmpeg" -hide_banner -version | head -3 || true
 if "$OUT/ffmpeg" -hide_banner -version | grep -q -- "--enable-gpl"; then
   echo "ERREUR : build GPL" >&2; exit 1
 fi

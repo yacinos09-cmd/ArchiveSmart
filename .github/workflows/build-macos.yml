@@ -86,7 +86,7 @@ jobs:
         run: |
           set -o pipefail
           python -m pytest -q -rfE --tb=short -p no:cacheprovider --ignore=tests/test_ui_smoke.py 2>&1 | tee pytest.log || {
-            echo "::error title=Tests macOS en échec (${{ matrix.label }})::$(tail -60 pytest.log | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=Tests macOS en échec (${{ matrix.label }})::$(tail -60 pytest.log | awk '{printf "%s%%0A", $0}')"
             exit 1; }
 
       - name: Test réel SigLIP 2 (non bloquant)
@@ -106,7 +106,7 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/build_macos.sh 2>&1 | tee build.log || {
-            echo "::error title=Construction macOS en échec (${{ matrix.label }})::$(tail -40 build.log | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=Construction macOS en échec (${{ matrix.label }})::$(tail -40 build.log | awk '{printf "%s%%0A", $0}')"
             exit 1; }
           ls -lh dist/*.dmg
           du -sh dist/ArchiVision.app
