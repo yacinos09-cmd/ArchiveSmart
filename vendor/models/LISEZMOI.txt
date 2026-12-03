@@ -1,0 +1,4 @@
+Modèles de visages livrés avec ArchiVision (téléchargés automatiquement par la compilation GitHub) :
+  face_detection_yunet_2023mar.onnx   (OpenCV Zoo, licence MIT)
+  face_recognition_sface_2021dec.onnx (OpenCV Zoo, licence Apache 2.0)
+Le modèle SigLIP 2 (recherche visuelle) est téléchargé au premier usage dans C:\ProgramData\ArchiVision\models.
