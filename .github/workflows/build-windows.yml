@@ -51,6 +51,16 @@ jobs:
           "$PWD\vendor\ffmpeg" | Out-File -Append $env:GITHUB_PATH
           & "$bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1
 
+      - name: Modèles visages (YuNet + SFace, OpenCV Zoo)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vendor/models | Out-Null
+          $base = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models"
+          Invoke-WebRequest "$base/face_detection_yunet/face_detection_yunet_2023mar.onnx" -OutFile vendor/models/face_detection_yunet_2023mar.onnx
+          Invoke-WebRequest "$base/face_recognition_sface/face_recognition_sface_2021dec.onnx" -OutFile vendor/models/face_recognition_sface_2021dec.onnx
+          Get-ChildItem vendor/models | ForEach-Object { "{0,-42} {1,8:N1} Mo" -f $_.Name, ($_.Length / 1MB) }
+          if ((Get-Item vendor/models/face_recognition_sface_2021dec.onnx).Length -lt 30MB) { throw "Modèle SFace incomplet" }
+
       - name: Dépendances
         run: |
           python -m pip install --upgrade pip
@@ -72,6 +82,20 @@ jobs:
             Write-Host "::error title=Tests en échec::$tail"
             exit 1
           }
+
+      - name: Test réel SigLIP 2 (téléchargement Hugging Face, non bloquant)
+        continue-on-error: true
+        shell: pwsh
+        env:
+          ARCHIVISION_REAL_VISION: "1"
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -m pytest -q -s -p no:cacheprovider tests/test_siglip_real.py *> siglip.log
+          $code = $LASTEXITCODE
+          Get-Content siglip.log
+          $lines = (Get-Content siglip.log | Where-Object { $_ -match '\|' -or $_ -match 'marge|passed|failed|Error' }) -join "%0A"
+          Write-Host "::notice title=Scores SigLIP 2::$lines"
+          if ($code -ne 0) { Write-Host "::warning title=Test SigLIP 2 en échec::$lines"; exit 1 }
 
       - name: Test de l'interface (hors écran, non bloquant)
         continue-on-error: true

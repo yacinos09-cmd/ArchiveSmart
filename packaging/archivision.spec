@@ -17,6 +17,10 @@ binaries += collect_dynamic_libs("onnxruntime")
 ffmpeg_dir = ROOT / "vendor" / "ffmpeg"
 if ffmpeg_dir.exists():
     datas.append((str(ffmpeg_dir), "vendor/ffmpeg"))
+models_dir = ROOT / "vendor" / "models"          # YuNet + SFace (visages), téléchargés par la CI
+if models_dir.exists():
+    datas.append((str(models_dir), "vendor/models"))
+datas += collect_data_files("tokenizers")
 
 a = Analysis(
     [str(SRC / "__main__.py")],
