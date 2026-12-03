@@ -3,7 +3,7 @@
 [![Build Windows](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml)
 
 Logiciel de gestion, d'indexation et de recherche dans des archives vidéo, 100 % local,
-pour **Windows 10/11** et **macOS 13 ou plus récent** (Apple Silicon et Intel), avec les mêmes fonctionnalités.
+pour **Windows 10/11** et **macOS 13 ou plus récent** (Mac Apple Silicon : M1 et suivants), avec les mêmes fonctionnalités.
 
 [![Build macOS](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-macos.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-macos.yml)
 
@@ -19,8 +19,8 @@ GitHub compile automatiquement l'application à chaque modification :
 ### macOS
 
 - **Télécharger** : onglet **Actions** → dernier run « Build macOS » réussi → **Artifacts** :
-  `ArchiVision-x.y.z-macOS-AppleSilicon` (Mac M1, M2, M3, M4…) ou `ArchiVision-x.y.z-macOS-Intel`.
-  (Menu Pomme → *À propos de ce Mac* : « Puce Apple » = Apple Silicon, « Processeur Intel » = Intel.)
+  `ArchiVision-x.y.z-macOS-AppleSilicon` (Mac M1, M2, M3, M4… ; menu Pomme → *À propos de ce Mac* doit
+  indiquer « Puce Apple » — les anciens Mac Intel ne sont pas pris en charge).
 - **Installer** : ouvrir le `.dmg`, glisser *ArchiVision* dans *Applications*.
 - **Premier lancement** : l'application n'est pas encore signée par un certificat Apple Developer, macOS la
   bloque donc la première fois. Double-cliquez une fois sur ArchiVision (message « non ouvert »), puis
