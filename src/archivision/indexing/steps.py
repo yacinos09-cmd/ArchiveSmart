@@ -28,6 +28,34 @@ class Context:
         self.con = con
         self._transcriber = None
         self._fallback_note = ""
+        self._embedder = None
+        self._faces = None
+
+    @property
+    def embedder(self):
+        """Modèle SigLIP 2 (images <-> texte), chargé une fois ; téléchargé au premier usage (~400 Mo)."""
+        if self._embedder is None:
+            from ..ai.vision import make_embedder
+
+            self._status("Préparation du modèle d'analyse des images (SigLIP 2) — au premier lancement il est "
+                         "téléchargé (environ 400 Mo)…")
+            try:
+                self._embedder = make_embedder(self.settings.cpu_threads)
+            except Exception as exc:
+                self._status(f"Échec du chargement du modèle d'analyse des images : {exc}")
+                raise RuntimeError(f"Modèle d'analyse des images indisponible ({exc}). Vérifiez la connexion "
+                                   "Internet pour le premier téléchargement.") from exc
+            self._status(f"Modèle d'analyse des images prêt : {self._embedder.name}")
+        return self._embedder
+
+    @property
+    def faces(self):
+        """Détection et reconnaissance de visages (YuNet + SFace, livrés avec l'application)."""
+        if self._faces is None:
+            from ..ai.vision import FaceAnalyzer
+
+            self._faces = FaceAnalyzer()
+        return self._faces
 
     def _status(self, text: str) -> None:
         if self.con is not None:
@@ -182,6 +210,80 @@ def step_transcribe(con, media_id, ctx, progress):
         wav.unlink(missing_ok=True)
 
 
+def step_visual(con, media_id, ctx, progress):
+    """Analyse des images (option) : une image toutes les N secondes, décodée une seule fois, sert à la fois
+    aux vecteurs SigLIP 2 (recherche « voir: … ») et aux visages (recherche de personnalités)."""
+    import numpy as np
+
+    m = _media(con, media_id)
+    scenes, faces = bool(m["analyze_scenes"]), bool(m["analyze_faces"])
+    if not (scenes or faces) or not m["width"]:
+        return
+    src = _path(con, media_id)
+    every = max(1, int(ctx.settings.frame_every_s))
+    width, height = ffmpeg.output_size(m["width"], m["height"], 640)
+    embedder = ctx.embedder if scenes else None
+    analyzer = ctx.faces if faces else None
+    thumb_dir = data_root() / "cache" / "thumbs" / str(media_id)
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    with Tx(con):
+        if scenes:
+            con.execute("DELETE FROM frame_vectors WHERE media_id=?", (media_id,))
+            con.execute("DELETE FROM thumbnails WHERE media_id=? AND path LIKE '%vis_%'", (media_id,))
+        if faces:
+            con.execute("DELETE FROM faces WHERE media_id=?", (media_id,))
+    expected = max(1, (m["duration_ms"] or 0) // (every * 1000) + 1)
+    pending: list = []          # (ts, image) en attente d'encodage SigLIP
+    face_rows: list = []
+    last = [None]               # dernier vecteur conservé (images quasi identiques ignorées)
+
+    def flush_vectors():
+        if not pending:
+            return
+        import cv2
+
+        vecs = embedder.images([img for _, img in pending])
+        rows, thumbs = [], []
+        for (ts, img), v in zip(pending, vecs):
+            if last[0] is not None and float(v @ last[0]) > 0.95:
+                continue        # plan fixe : rien de nouveau à indexer
+            last[0] = v
+            rows.append((media_id, ts, embedder.name, v.astype(np.float16).tobytes()))
+            # vignette exacte du plan retenu : c'est elle qu'affichent les résultats « image »
+            small = cv2.resize(img, (320, max(2, img.shape[0] * 320 // img.shape[1])), interpolation=cv2.INTER_AREA)
+            ok, buf = cv2.imencode(".jpg", cv2.cvtColor(small, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                path = thumb_dir / f"vis_{ts:010d}.jpg"
+                buf.tofile(str(path))
+                thumbs.append((media_id, ts, str(path)))
+        with Tx(con):
+            con.executemany("INSERT INTO frame_vectors(media_id, ts_ms, model, vec) VALUES (?,?,?,?)", rows)
+            con.executemany("INSERT INTO thumbnails(media_id, ts_ms, path) VALUES (?,?,?)", thumbs)
+        pending.clear()
+
+    def flush_faces():
+        if face_rows:
+            with Tx(con):
+                con.executemany("INSERT INTO faces(media_id, ts_ms, x, y, w, h, score, vec) VALUES (?,?,?,?,?,?,?,?)",
+                                face_rows)
+            face_rows.clear()
+
+    for i, (ts, img) in enumerate(ffmpeg.iter_frames(src, every, width, height)):
+        if analyzer is not None:
+            for f in analyzer.analyze(img):
+                face_rows.append((media_id, ts, *f.box, f.score, f.vec.astype(np.float32).tobytes()))
+            if len(face_rows) >= 200:
+                flush_faces()
+        if embedder is not None:
+            pending.append((ts, img))
+            if len(pending) >= 16:
+                flush_vectors()
+        progress(min(0.99, (i + 1) / expected))
+    if embedder is not None:
+        flush_vectors()
+    flush_faces()
+
+
 def step_finalize(con, media_id, ctx, progress):
     with Tx(con):
         con.execute("UPDATE media SET status='indexed' WHERE id=?", (media_id,))
@@ -191,6 +293,7 @@ STEPS: dict[str, Callable] = {
     "probe": step_probe,
     "thumbs": step_thumbs,
     "transcribe": step_transcribe,
+    "visual": step_visual,
     "finalize": step_finalize,
 }
 

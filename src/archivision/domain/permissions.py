@@ -12,6 +12,8 @@ PERMISSIONS: list[tuple[str, str, str]] = [
     ("search.use", "Recherche", "Utiliser la recherche"),
     ("media.play", "Recherche", "Lire les vidéos"),
     ("media.view_sensitive", "Recherche", "Voir les vidéos marquées sensibles"),
+    ("faces.search", "Personnalités", "Rechercher une personnalité dans les vidéos"),
+    ("faces.manage", "Personnalités", "Gérer les personnalités et leurs photos de référence"),
     ("export.clip", "Export", "Exporter des extraits"),
     ("export.report", "Export", "Exporter des rapports et sous-titres"),
     ("export.original", "Export", "Copier le fichier original"),
@@ -40,12 +42,12 @@ DEFAULT_ROLES: dict[str, tuple[str, set[str]]] = {
         {
             "library.view", "library.import", "library.relink", "meta.edit", "transcript.edit",
             "search.use", "media.play", "media.view_sensitive", "export.clip", "export.report",
-            "export.original", "jobs.view", "jobs.manage",
+            "export.original", "jobs.view", "jobs.manage", "faces.search", "faces.manage",
         },
     ),
     "Documentaliste": (
         "Cherche, lit, exporte des extraits et rapports",
-        {"library.view", "search.use", "media.play", "export.clip", "export.report", "jobs.view"},
+        {"library.view", "search.use", "media.play", "export.clip", "export.report", "jobs.view", "faces.search"},
     ),
     "Consultant": (
         "Cherche et lit, sans export",

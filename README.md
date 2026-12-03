@@ -1,4 +1,4 @@
-# ArchiVision 0.1 — MVP (phase 1)
+# ArchiVision 0.2 — phase 2 : recherche dans les images et personnalités
 
 [![Build Windows](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml)
 
@@ -17,7 +17,7 @@ GitHub compile automatiquement l'application à chaque modification :
 
 - **Comptes et droits** : premier administrateur créé au lancement (avec code de récupération), connexion Argon2id,
   verrouillage après 5 échecs, 5 rôles livrés (Administrateur, Archiviste, Documentaliste, Consultant, Invité),
-  matrice de 19 permissions modifiable, collections restreintes avec accès par rôle ou par utilisateur,
+  matrice de 21 permissions modifiable, collections restreintes avec accès par rôle ou par utilisateur,
   vidéos « sensibles », journal d'audit.
 - **Bibliothèque** : import de dossiers, de disques ou de fichiers (MP4, MOV, MKV, AVI, MXF, MTS…), détection des
   doublons par empreinte, disques externes reconnus même sous une autre lettre, métadonnées (titre, date, lieu,
@@ -33,7 +33,26 @@ GitHub compile automatiquement l'application à chaque modification :
 - **Exports** : extrait rapide (copie de flux) ou précis (ré-encodé), sous-titres SRT/VTT, rapport CSV,
   copie de l'original.
 
-La recherche visuelle (SigLIP 2, YOLO) est la phase 2 : le schéma et l'architecture sont prêts à l'accueillir.
+### Nouveautés de la phase 2 (0.2)
+
+- **Analyse des images, en option** : deux cases à cocher à l'import (décochées par défaut, cochables par défaut
+  dans *Réglages*), ou après coup par clic droit dans la Bibliothèque → *Analyser les images (scènes, visages)…*.
+  Une image est analysée toutes les 2 s (réglable), en une seule passe FFmpeg partagée par les deux analyses.
+- **Recherche de ce qu'on voit** avec SigLIP 2 (Apache 2.0, ONNX quantifié, ~400 Mo téléchargés au premier usage,
+  multilingue) : `voir: foule devant un hôpital`, `voir: drapeau`, `voir: port avec des bateaux`.
+  Sans préfixe, la parole et les images sont cherchées ensemble et fusionnées ; `dit:` limite à la parole.
+  Les plans fixes sont dédupliqués et la vignette affichée est l'image exacte retrouvée.
+- **Personnalités** (onglet dédié) : créez une fiche (ex. « Ministre de la Santé »), ajoutez 2 à 5 photos de
+  référence, puis *Rechercher dans les vidéos* : toutes ses apparitions, avec le visage trouvé, le timecode et le
+  taux de ressemblance ; double-clic pour ouvrir le lecteur au bon moment avec les marqueurs.
+  Aussi dans la barre de recherche : `personne:"Ministre de la Santé"`, ou `personne:"Ministre" budget` pour les
+  moments où il apparaît à moins de 30 s d'un passage où « budget » est dit.
+  Détection YuNet + reconnaissance SFace (OpenCV Zoo, MIT / Apache 2.0) livrées avec l'application : fonctionne
+  hors ligne. La reconnaissance faciale peut se tromper : vérifiez les résultats, et ajustez le seuil (0,40 par
+  défaut) si besoin.
+- **Droits** : deux nouvelles permissions, *Rechercher une personnalité* (Archiviste, Documentaliste) et
+  *Gérer les personnalités et leurs photos* (Archiviste) ; les collections restreintes s'appliquent aussi aux
+  résultats visuels ; recherches et ajouts de photos tracés dans le journal d'audit.
 
 ## Installation pour le développement (Windows 10/11 x64)
 
@@ -81,7 +100,8 @@ python -m pytest -q
 | --- | --- |
 | `C:\ProgramData\ArchiVision\library.db` | Base SQLite (WAL) : vidéos, transcriptions, comptes, audit |
 | `…\cache\thumbs\` | Vignettes |
-| `…\models\` | Modèles IA |
+| `…\models\` | Modèles IA (Whisper, SigLIP 2) |
+| `…\persons\` | Photos de référence des personnalités |
 | `…\settings.json` | Réglages d'indexation |
 | `…\logs\` | `app.log`, `indexer.log` |
 
@@ -98,18 +118,20 @@ src/archivision/
   infra/               SQLite + migrations, FFmpeg
   services/            auth, autorisations, administration, bibliothèque, recherche, export
   indexing/            file de tâches, étapes, processus indexeur
-  ai/                  matériel, transcription
+  ai/                  matériel, transcription, vision (SigLIP 2, visages)
   ui/                  écrans PySide6
 tests/                 sécurité, pipeline + recherche, interface (hors écran)
 packaging/             PyInstaller, Inno Setup
 .github/workflows/     compilation Windows automatique
 ```
 
-## Limites connues de la 0.1
+## Limites connues
 
 - La transcription réelle (faster-whisper) et la lecture vidéo sont à valider sur un poste Windows réel
   (la CI teste avec le moteur de démonstration).
 - Un administrateur Windows peut copier `library.db` : chiffrement SQLCipher prévu en phase 3.
-- Une seule piste audio transcrite (la première) ; choix de piste pour les MXF multipistes en phase 2.
+- Une seule piste audio transcrite (la première).
+- L'analyse des images tourne sur le processeur (ONNX Runtime) ; sa durée dépend de la machine et de
+  l'intervalle choisi. Le seuil de recherche visuelle est réglable dans *Réglages*.
 - L'exécutable n'est pas signé : Windows SmartScreen affichera un avertissement (« Informations complémentaires »
   → « Exécuter quand même ») tant qu'aucun certificat de signature de code n'est utilisé.

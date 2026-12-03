@@ -5,10 +5,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
-                               QFormLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+                               QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QPlainTextEdit, QProgressDialog, QPushButton, QSplitter, QTableView, QVBoxLayout,
                                QWidget)
 
+from ..config import Settings
 from ..indexing import jobs as jobq
 from ..services.library_service import LibraryService
 from .common import STATUS_LABELS, Worker, fmt_ms, set_primary, show_error, thumb
@@ -90,6 +91,8 @@ class ImportDialog(QDialog):
         form.addRow("Lieu", self.location)
         form.addRow("Date de tournage", self.date)
         lay.addLayout(form)
+        self.visual = VisualOptions(Settings.load())
+        lay.addWidget(self.visual)
         btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         set_primary(btns.button(QDialogButtonBox.Ok)).setText("Importer et indexer")
         btns.accepted.connect(self._ok)
@@ -120,6 +123,41 @@ class ImportDialog(QDialog):
     def meta(self) -> dict:
         return {"project": self.project.text().strip(), "location": self.location.text().strip(),
                 "shot_date": self.date.text().strip()}
+
+
+class VisualOptions(QGroupBox):
+    """Options cochables de l'analyse des images (phase 2)."""
+
+    def __init__(self, settings: Settings, title: str = "Analyse des images (optionnelle, plus longue)"):
+        super().__init__(title)
+        lay = QVBoxLayout(self)
+        self.scenes = QCheckBox("Analyse visuelle : rechercher ce qu'on voit (objets, lieux, scènes)")
+        self.faces = QCheckBox("Détection des visages : rechercher des personnalités")
+        self.scenes.setChecked(settings.analyze_scenes_default)
+        self.faces.setChecked(settings.analyze_faces_default)
+        note = QLabel(f"Une image analysée toutes les {settings.frame_every_s} s. Le modèle visuel (~400 Mo) est "
+                      "téléchargé au premier usage ; la détection des visages fonctionne hors ligne.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        lay.addWidget(self.scenes)
+        lay.addWidget(self.faces)
+        lay.addWidget(note)
+
+
+class VisualDialog(QDialog):
+    def __init__(self, n: int, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Analyser les images")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"Lancer l'analyse des images sur {n} vidéo(s) sélectionnée(s) :"))
+        self.options = VisualOptions(Settings.load(), "Analyses à effectuer")
+        self.options.scenes.setChecked(True)
+        lay.addWidget(self.options)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        set_primary(btns.button(QDialogButtonBox.Ok)).setText("Lancer l'analyse")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
 
 
 class Inspector(QWidget):
@@ -269,6 +307,7 @@ class LibraryView(QWidget):
         from PySide6.QtGui import QAction
         s = self.ctx.session
         acts = [("Ouvrir dans le lecteur", self._open, s.can("media.play")),
+                ("Analyser les images (scènes, visages)…", self._visual, s.can("jobs.manage")),
                 ("Indexer en priorité", self._urgent, s.can("jobs.manage")),
                 ("Réindexer", self._reindex, s.can("jobs.manage")),
                 ("Retirer de la bibliothèque", self._remove, s.can("library.delete"))]
@@ -315,6 +354,25 @@ class LibraryView(QWidget):
         if ids:
             self.open_media.emit(ids[0], 0, "")
 
+    def _visual(self):
+        ids = self._selected_ids()
+        if not ids:
+            return
+        dlg = VisualDialog(len(ids), self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            n = LibraryService(self.ctx.con, self.ctx.session).request_visual(
+                ids, dlg.options.scenes.isChecked(), dlg.options.faces.isChecked())
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        if n:
+            self.ctx.indexer.start()
+            QMessageBox.information(self, "Analyse des images",
+                                    f"Analyse programmée pour {n} vidéo(s) : suivez-la dans l'onglet Indexation.")
+        self.refresh()
+
     def _urgent(self):
         for mid in self._selected_ids():
             jobq.set_priority(self.ctx.con, mid, True)
@@ -343,6 +401,7 @@ class LibraryView(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         files, coll, meta = dlg.files, dlg.collection.currentData(), dlg.meta()
+        scenes, faces = dlg.visual.scenes.isChecked(), dlg.visual.faces.isChecked()
         progress = QProgressDialog("Import en cours…", "Masquer", 0, len(files), self)
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(300)
@@ -351,7 +410,8 @@ class LibraryView(QWidget):
             con = self.ctx.new_connection()
             try:
                 return LibraryService(con, self.ctx.session).import_files(
-                    files, coll, meta, progress=lambda i, n, name: worker.progress.emit(i, n, name))
+                    files, coll, meta, progress=lambda i, n, name: worker.progress.emit(i, n, name),
+                    analyze_scenes=scenes, analyze_faces=faces)
             finally:
                 con.close()
 

@@ -127,3 +127,53 @@ def export_clip(src: str | Path, start_ms: int, end_ms: int, dst: str | Path, pr
     else:
         args += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
     _run(args + [str(dst)])
+
+
+def iter_frames(src: str | Path, every_s: float, width: int, height: int):
+    """Décode la vidéo une seule fois et produit (ts_ms, image RGB uint8 HxWx3) toutes les `every_s` secondes.
+    `width`/`height` : taille de sortie (paire), calculée par l'appelant à partir de ffprobe."""
+    import numpy as np
+
+    cmd = [binary("ffmpeg"), "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(src), "-an", "-sn",
+           "-vf", f"fps=1/{every_s},scale={width}:{height}", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                            creationflags=_NO_WINDOW, bufsize=width * height * 3 * 4)
+    size = width * height * 3
+    i = 0
+    try:
+        while True:
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            yield int(i * every_s * 1000), np.frombuffer(buf, np.uint8).reshape(height, width, 3)
+            i += 1
+    finally:
+        proc.stdout.close()
+        err = proc.stderr.read().decode("utf-8", "replace").strip()
+        proc.stderr.close()
+        if proc.wait() != 0 and i == 0:
+            raise FFmpegError(err.splitlines()[-1] if err else "Décodage vidéo impossible")
+
+
+def output_size(width: int | None, height: int | None, max_width: int = 640) -> tuple[int, int]:
+    """Taille d'analyse : largeur ≤ max_width, dimensions paires, proportions conservées."""
+    if not width or not height:
+        return max_width, max_width * 9 // 16 // 2 * 2
+    w = min(max_width, width) // 2 * 2
+    h = max(2, round(height * w / width / 2) * 2)
+    return w, h
+
+
+def face_crop(src: str | Path, ts_ms: int, box: tuple[float, float, float, float], dst: str | Path,
+              size: int = 112) -> None:
+    """Vignette carrée d'un visage (boîte normalisée élargie de 30 %) à l'instant ts_ms."""
+    x, y, w, h = box
+    side = max(w, h) * 1.3
+    cx, cy = x + w / 2, y + h / 2
+    x0 = min(max(0.0, cx - side / 2), 1 - min(side, 1))
+    y0 = min(max(0.0, cy - side / 2), 1 - min(side, 1))
+    side_w = min(side, 1.0)
+    vf = (f"crop=iw*{side_w:.4f}:ih*{side_w:.4f}:iw*{x0:.4f}:ih*{y0:.4f},"
+          f"scale={size}:{size}:force_original_aspect_ratio=decrease")
+    _run([binary("ffmpeg"), "-nostdin", "-hide_banner", "-y", "-ss", f"{ts_ms / 1000:.3f}", "-i", str(src),
+          "-frames:v", "1", "-vf", vf, "-q:v", "3", str(dst)], timeout=120)

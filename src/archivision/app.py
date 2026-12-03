@@ -35,6 +35,13 @@ def selftest() -> int:
         import faster_whisper
         log_lines.append(f"faster-whisper {faster_whisper.__version__}, ctranslate2 {ctranslate2.__version__}, "
                          f"CUDA: {ctranslate2.get_cuda_device_count()}")
+        import cv2
+        from .ai.vision import FaceAnalyzer
+        FaceAnalyzer()
+        log_lines.append(f"OpenCV {cv2.__version__}, visages YuNet + SFace OK")
+        import onnxruntime
+        import tokenizers
+        log_lines.append(f"onnxruntime {onnxruntime.__version__}, tokenizers {tokenizers.__version__}")
         import PySide6.QtMultimedia
         import PySide6.QtWidgets
         log_lines.append(f"Qt {PySide6.QtWidgets.__name__}, {PySide6.QtMultimedia.__name__}")

@@ -4,16 +4,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
-                               QTableView, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+                               QPushButton, QTableView, QVBoxLayout, QWidget)
 
 from ..services.export_service import ExportService
 from ..services.search_service import SearchService
 from .common import HtmlDelegate, fmt_ms, show_error, thumb
 from .context import AppContext
 
-HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>projet:</b>JT · <b>lieu:</b>Djibouti · "
-        "<b>langue:</b>fr · <b>date:</b>2015..2018 · <b>collection:</b>… · <b>tag:</b>…")
+HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>dit:</b> parole seule · "
+        "<b>voir:</b> images seules (ex. voir: foule devant un hôpital) · <b>personne:</b>\"Nom\" · "
+        "<b>projet:</b>JT · <b>lieu:</b>Djibouti · <b>langue:</b>fr · <b>date:</b>2015..2018 · <b>tag:</b>…")
 COLS = ["", "Vidéo", "Timecode", "Extrait", "Type"]
 
 
@@ -49,7 +50,8 @@ class HitModel(QAbstractTableModel):
                 if h.kind == "métadonnées":
                     return "—"
                 rng = f"{fmt_ms(h.start_ms)}"
-                return rng + (f"\n({h.n_hits} passages)" if h.n_hits > 1 else "")
+                unit = "passages" if h.kind.startswith("parole") else "images"
+                return rng + (f"\n({h.n_hits} {unit})" if h.n_hits > 1 else "")
             if c == 3:
                 return h.snippet
             if c == 4:
@@ -73,6 +75,7 @@ class SearchView(QWidget):
         lay.addWidget(tips)
         bar = QHBoxLayout()
         self.summary = QLabel("Tapez une recherche dans la barre du haut (Ctrl+K).")
+        self.summary.setWordWrap(True)
         self.export_btn = QPushButton("Exporter les résultats (CSV)…")
         self.export_btn.clicked.connect(self._export)
         self.export_btn.setVisible(ctx.session.can("export.report"))
@@ -102,16 +105,22 @@ class SearchView(QWidget):
         self.query = text.strip()
         if not self.query:
             return
+        svc = SearchService(self.ctx.con, self.ctx.session)
+        QApplication.setOverrideCursor(Qt.WaitCursor)        # 1re recherche visuelle : chargement du modèle
         try:
-            hits = SearchService(self.ctx.con, self.ctx.session).search(self.query)
+            hits = svc.search(self.query)
         except Exception as exc:
+            QApplication.restoreOverrideCursor()
             show_error(self, exc)
             return
+        QApplication.restoreOverrideCursor()
         self.model.set_hits(hits)
-        n_speech = sum(1 for h in hits if h.kind == "parole")
+        n_speech = sum(1 for h in hits if h.kind.startswith("parole"))
         n_videos = len({h.media_id for h in hits})
-        self.summary.setText(f"{len(hits)} résultat(s) dans {n_videos} vidéo(s) — {n_speech} passage(s) parlé(s). "
-                             "Entrée ou double-clic : ouvrir au timecode.")
+        n_image = sum(1 for h in hits if "image" in h.kind or h.kind == "personne")
+        notes = ("\n" + " ".join(svc.notes)) if svc.notes else ""
+        self.summary.setText(f"{len(hits)} résultat(s) dans {n_videos} vidéo(s) — {n_speech} passage(s) parlé(s), "
+                             f"{n_image} moment(s) à l'image. Entrée ou double-clic : ouvrir au timecode.{notes}")
         self.export_btn.setEnabled(bool(hits))
         if hits:
             self.table.selectRow(0)

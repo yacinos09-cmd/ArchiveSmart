@@ -10,6 +10,7 @@ from ..indexing import jobs as jobq
 from .admin_view import AdminView
 from .context import AppContext
 from .library_view import LibraryView
+from .persons_view import PersonsView
 from .player_view import PlayerView
 from .queue_view import QueueView
 from .search_view import SearchView
@@ -37,7 +38,8 @@ class MainWindow(QMainWindow):
         ml = QVBoxLayout(main)
         self.searchbar = QLineEdit()
         self.searchbar.setObjectName("searchbar")
-        self.searchbar.setPlaceholderText("Rechercher une phrase dite, un mot, un projet, un lieu…   (Ctrl+K)")
+        self.searchbar.setPlaceholderText("Rechercher une phrase dite, ce qu'on voit (voir: port), une personnalité "
+                                          "(personne:Nom), un projet…   (Ctrl+K)")
         self.searchbar.setClearButtonEnabled(True)
         self.searchbar.returnPressed.connect(self.run_search)
         self.searchbar.setEnabled(s.can("search.use"))
@@ -60,6 +62,10 @@ class MainWindow(QMainWindow):
         if s.can("media.play"):
             self.player = PlayerView(ctx)
             self._add("player", "Lecteur", self.player)
+        if s.can("faces.search"):
+            self.persons = PersonsView(ctx)
+            self.persons.open_media.connect(self.open_media)
+            self._add("persons", "Personnalités", self.persons)
         if s.can("jobs.view"):
             self._add("queue", "Indexation", QueueView(ctx))
         if AdminView.visible_for(s):
