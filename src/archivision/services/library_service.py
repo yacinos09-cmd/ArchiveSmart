@@ -116,7 +116,7 @@ class LibraryService:
         return sorted(out)
 
     def import_files(self, files: list[Path], collection_id: int | None = None, meta: dict | None = None,
-                     progress=None) -> ImportReport:
+                     progress=None, analyze_scenes: bool = False, analyze_faces: bool = False) -> ImportReport:
         require(self.s, "library.import")
         rep = ImportReport(messages=[])
         meta = {k: v for k, v in (meta or {}).items() if k in META_FIELDS and v not in (None, "")}
@@ -144,9 +144,10 @@ class LibraryService:
                     continue
                 with Tx(self.con):
                     cols = ["volume_id", "rel_path", "file_name", "size_bytes", "fingerprint", "collection_id",
-                            "added_by", "title"] + [k for k in meta if k not in ("collection_id", "title")]
+                            "added_by", "title", "analyze_scenes", "analyze_faces"] + \
+                           [k for k in meta if k not in ("collection_id", "title")]
                     vals = [vid, rel, f.name, f.stat().st_size, fp, collection_id or meta.get("collection_id"),
-                            self.s.user_id, meta.get("title") or f.stem] + \
+                            self.s.user_id, meta.get("title") or f.stem, int(analyze_scenes), int(analyze_faces)] + \
                            [meta[k] for k in meta if k not in ("collection_id", "title")]
                     cur = self.con.execute(
                         f"INSERT INTO media({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", vals)
@@ -260,6 +261,22 @@ class LibraryService:
                     except OSError:
                         pass
             audit(self.con, self.s, "library.remove", ",".join(map(str, media_ids)))
+
+    def request_visual(self, media_ids: list[int], scenes: bool, faces: bool) -> int:
+        """Lance (ou relance) l'analyse des images sur des vidéos déjà importées. Renvoie le nombre de vidéos."""
+        require(self.s, "jobs.manage")
+        if not (scenes or faces):
+            return 0
+        n = 0
+        with Tx(self.con):
+            for mid in media_ids:
+                self.con.execute("UPDATE media SET analyze_scenes=MAX(analyze_scenes, ?), "
+                                 "analyze_faces=MAX(analyze_faces, ?) WHERE id=?", (int(scenes), int(faces), mid))
+                jobq.enqueue_visual(self.con, mid)
+                n += 1
+            audit(self.con, self.s, "visual.request", ",".join(map(str, media_ids)),
+                  f"scenes={scenes} faces={faces}")
+        return n
 
     def reindex(self, media_id: int) -> None:
         require(self.s, "jobs.manage")
