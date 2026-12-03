@@ -1,0 +1,124 @@
+# Compile ArchiVision pour macOS à chaque push :
+#   - tests automatiques sur un vrai Mac
+#   - application ArchiVision.app dans une image disque .dmg (Apple Silicon et Intel)
+# Les fichiers sont téléchargeables dans l'onglet Actions > dernier run « Build macOS » > Artifacts.
+# Un tag "v0.2.0" (par ex.) attache en plus les .dmg à la Release GitHub.
+name: Build macOS
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest          # Apple Silicon (M1 et suivants)
+            label: AppleSilicon
+          - runner: macos-15-intel        # Mac Intel
+            label: Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      FFMPEG_VERSION: "7.1.1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Version
+        id: version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then v="${GITHUB_REF_NAME#v}"
+          else v="$(sed -nE 's/^version = "(.+)"/\1/p' pyproject.toml)"; fi
+          echo "value=$v" >> "$GITHUB_OUTPUT"
+          echo "Version : $v — $(sw_vers -productName) $(sw_vers -productVersion), $(uname -m)"
+
+      - name: FFmpeg en cache
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: vendor/ffmpeg
+          key: ffmpeg-lgpl-${{ env.FFMPEG_VERSION }}-${{ matrix.label }}-macos13-v1
+
+      - name: FFmpeg (compilation LGPL, VideoToolbox)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ "$(uname -m)" = "x86_64" ]; then brew install nasm; fi
+          bash scripts/build_ffmpeg_macos.sh vendor/ffmpeg
+
+      - name: FFmpeg dans le PATH
+        run: |
+          chmod +x vendor/ffmpeg/ffmpeg vendor/ffmpeg/ffprobe
+          echo "$PWD/vendor/ffmpeg" >> "$GITHUB_PATH"
+          vendor/ffmpeg/ffmpeg -hide_banner -version | head -1
+
+      - name: Modèles visages (YuNet + SFace, OpenCV Zoo)
+        run: |
+          mkdir -p vendor/models
+          base="https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models"
+          curl -fsSL "$base/face_detection_yunet/face_detection_yunet_2023mar.onnx" -o vendor/models/face_detection_yunet_2023mar.onnx
+          curl -fsSL "$base/face_recognition_sface/face_recognition_sface_2021dec.onnx" -o vendor/models/face_recognition_sface_2021dec.onnx
+          ls -lh vendor/models
+          test "$(stat -f%z vendor/models/face_recognition_sface_2021dec.onnx)" -gt 30000000
+
+      - name: Dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]" pillow
+
+      - name: Tests
+        env:
+          ARCHIVISION_FAKE_ASR: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -o pipefail
+          python -m pytest -q -rfE --tb=short -p no:cacheprovider --ignore=tests/test_ui_smoke.py 2>&1 | tee pytest.log || {
+            echo "::error title=Tests macOS en échec (${{ matrix.label }})::$(tail -60 pytest.log | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1; }
+
+      - name: Test réel SigLIP 2 (non bloquant)
+        continue-on-error: true
+        env:
+          ARCHIVISION_REAL_VISION: "1"
+        run: python -m pytest -q -s -p no:cacheprovider tests/test_siglip_real.py
+
+      - name: Test de l'interface (hors écran, non bloquant)
+        continue-on-error: true
+        env:
+          ARCHIVISION_FAKE_ASR: "1"
+          QT_QPA_PLATFORM: offscreen
+        run: python -m pytest -q tests/test_ui_smoke.py
+
+      - name: Application et image disque (.app, .dmg)
+        run: |
+          set -o pipefail
+          bash scripts/build_macos.sh 2>&1 | tee build.log || {
+            echo "::error title=Construction macOS en échec (${{ matrix.label }})::$(tail -40 build.log | sed ':a;N;$!ba;s/\n/%0A/g')"
+            exit 1; }
+          ls -lh dist/*.dmg
+          du -sh dist/ArchiVision.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArchiVision-${{ steps.version.outputs.value }}-macOS-${{ matrix.label }}
+          path: dist/*.dmg
+          compression-level: 0
+
+      - name: Release GitHub (sur tag v*)
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.dmg
