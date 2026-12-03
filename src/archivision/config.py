@@ -13,19 +13,38 @@ APP_NAME = "ArchiVision"
 def data_root() -> Path:
     """Dossier de la bibliothèque partagée de la machine.
 
-    Windows : %PROGRAMDATA%\\ArchiVision ; ailleurs : ~/.archivision.
-    La variable ARCHIVISION_HOME permet de le déplacer (tests, disque dédié).
+    Windows : %PROGRAMDATA%\\ArchiVision ; macOS : /Users/Shared/ArchiVision (partagé par les comptes du Mac) ;
+    ailleurs : ~/.archivision. La variable ARCHIVISION_HOME permet de le déplacer (tests, disque dédié).
     """
     override = os.environ.get("ARCHIVISION_HOME")
     if override:
         root = Path(override)
     elif sys.platform == "win32":
         root = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / APP_NAME
+    elif sys.platform == "darwin":
+        root = Path("/Users/Shared") / APP_NAME
     else:
         root = Path.home() / ".archivision"
     for sub in ("cache/thumbs", "cache/audio", "cache/proxies", "models", "exports", "logs"):
-        (root / sub).mkdir(parents=True, exist_ok=True)
+        d = root / sub
+        if not d.is_dir():
+            d.mkdir(parents=True, exist_ok=True)
+            if sys.platform == "darwin" and not override:
+                share_path(root, d.parent, d)
     return root
+
+
+def share_path(*paths: Path) -> None:
+    """macOS : la bibliothèque de /Users/Shared doit rester modifiable par tous les comptes du Mac
+    (équivalent du dossier ProgramData ouvert en écriture par l'installeur Windows). Les droits d'accès
+    aux vidéos restent gérés par les comptes ArchiVision."""
+    if sys.platform != "darwin":
+        return
+    for p in paths:
+        try:
+            os.chmod(p, 0o777 if p.is_dir() else 0o666)
+        except OSError:
+            pass
 
 
 def ensure_std_streams() -> None:

@@ -82,7 +82,7 @@ class Context:
                 self._status(f"Échec du chargement du modèle « {name} » : {exc}")
                 raise RuntimeError(
                     f"Modèle de transcription « {name} » indisponible ({exc}). Vérifiez la connexion Internet "
-                    f"pour le premier téléchargement, ou copiez le modèle dans {models}\\faster-whisper-{name}"
+                    f"pour le premier téléchargement, ou copiez le modèle dans {models / ('faster-whisper-' + name)}"
                 ) from exc
             self._status(f"Modèle de transcription prêt : {self._transcriber.name}" + self._fallback_note)
         return self._transcriber
