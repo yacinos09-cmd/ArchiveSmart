@@ -4,7 +4,7 @@
 # Utilisation : scripts/build_ffmpeg_macos.sh [dossier_de_sortie]   (défaut : vendor/ffmpeg)
 set -euo pipefail
 
-VERSION="${FFMPEG_VERSION:-7.1.1}"
+VERSION="${FFMPEG_VERSION:-8.0.1}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${1:-$ROOT/vendor/ffmpeg}"
 WORK="$(mktemp -d)"
@@ -16,7 +16,7 @@ fi
 cd "$WORK"
 echo "FFmpeg $VERSION ($(uname -m)), macOS minimum $MACOSX_DEPLOYMENT_TARGET"
 if ! curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz" -o ffmpeg.tar.xz; then
-  echo "ffmpeg-$VERSION introuvable, repli sur 7.1"; VERSION=7.1
+  echo "ffmpeg-$VERSION introuvable, repli sur 8.0"; VERSION=8.0
   curl -fsSL "https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz" -o ffmpeg.tar.xz
 fi
 tar xf ffmpeg.tar.xz
@@ -48,7 +48,15 @@ if ! ./configure \
   fi
   exit 1
 fi
-make -j"$(sysctl -n hw.ncpu)"
+trap - ERR
+if ! make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1; then
+  grep -E "error:|Error [0-9]" make.log | head -30 >&2 || tail -40 make.log >&2
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::error title=Compilation FFmpeg $VERSION en échec::$( (grep -E 'error:|Error [0-9]' make.log || tail -25 make.log) | head -20 | awk '{printf "%s%%0A", $0}')"
+  fi
+  exit 1
+fi
+tail -3 make.log
 
 mkdir -p "$OUT"
 cp ffmpeg ffprobe "$OUT/"

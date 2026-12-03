@@ -1,6 +1,6 @@
 # Compile ArchiVision pour macOS à chaque push :
 #   - tests automatiques sur un vrai Mac
-#   - application ArchiVision.app dans une image disque .dmg (Apple Silicon et Intel)
+#   - application ArchiVision.app dans une image disque .dmg (Mac Apple Silicon : M1 et suivants)
 # Les fichiers sont téléchargeables dans l'onglet Actions > dernier run « Build macOS » > Artifacts.
 # Un tag "v0.2.0" (par ex.) attache en plus les .dmg à la Release GitHub.
 name: Build macOS
@@ -23,13 +23,11 @@ jobs:
         include:
           - runner: macos-latest          # Apple Silicon (M1 et suivants)
             label: AppleSilicon
-          - runner: macos-15-intel        # Mac Intel
-            label: Intel
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
-      FFMPEG_VERSION: "7.1.1"
+      FFMPEG_VERSION: "8.0.1"
     steps:
       - uses: actions/checkout@v4
 
@@ -56,7 +54,6 @@ jobs:
       - name: FFmpeg (compilation LGPL, VideoToolbox)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         run: |
-          if [ "$(uname -m)" = "x86_64" ]; then brew install nasm; fi
           bash scripts/build_ffmpeg_macos.sh vendor/ffmpeg
 
       - name: FFmpeg dans le PATH
