@@ -11,6 +11,8 @@ from archivision.services import library_service as lib
 
 @pytest.fixture()
 def fake_mac(monkeypatch):
+    if sys.platform == "win32":
+        pytest.skip("simulation macOS impossible sous Windows (chemins POSIX)")
     monkeypatch.setattr(sys, "platform", "darwin")
     lib._mac_volume.cache_clear()
     yield
