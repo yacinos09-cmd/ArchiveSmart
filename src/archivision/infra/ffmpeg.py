@@ -51,13 +51,13 @@ def _run(args: list[str], timeout: float | None = None) -> subprocess.CompletedP
 @lru_cache(maxsize=None)
 def h264_encoder() -> str:
     """Meilleur encodeur disponible : libx264 (builds GPL), h264_mf (Windows Media Foundation, builds LGPL),
-    libopenh264, sinon mpeg4."""
+    h264_videotoolbox (macOS, puce vidéo du Mac), libopenh264, sinon mpeg4."""
     try:
         out = _run([binary("ffmpeg"), "-hide_banner", "-encoders"], timeout=30).stdout.decode("utf-8", "replace")
     except (FFmpegError, OSError, subprocess.TimeoutExpired):
         return "mpeg4"
     names = {line.split()[1] for line in out.splitlines() if len(line.split()) > 1 and line.startswith(" V")}
-    for enc in ("libx264", "h264_mf", "libopenh264"):
+    for enc in ("libx264", "h264_mf", "h264_videotoolbox", "libopenh264"):
         if enc in names:
             return enc
     return "mpeg4"
@@ -122,7 +122,8 @@ def export_clip(src: str | Path, start_ms: int, end_ms: int, dst: str | Path, pr
     if precise:
         enc = h264_encoder()
         vopts = {"libx264": ["-preset", "veryfast", "-crf", "18"],
-                 "h264_mf": ["-b:v", "12M"], "libopenh264": ["-b:v", "12M"], "mpeg4": ["-q:v", "2"]}[enc]
+                 "h264_mf": ["-b:v", "12M"], "h264_videotoolbox": ["-b:v", "12M"], "libopenh264": ["-b:v", "12M"],
+                 "mpeg4": ["-q:v", "2"]}[enc]
         args += ["-c:v", enc, *vopts, "-c:a", "aac", "-b:a", "192k"]
     else:
         args += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
