@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import plistlib
 import sqlite3
+import subprocess
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from ..infra.db import Tx
@@ -31,6 +34,27 @@ def _windows_volume(root: str) -> tuple[str, str] | None:
     return f"{serial.value:08X}", label.value
 
 
+@lru_cache(maxsize=256)
+def _mac_volume(mount: str, dev: int = 0) -> tuple[str, str]:
+    """macOS : identifiant stable d'un volume monté (UUID APFS/HFS/exFAT via diskutil), même renommé ou
+    remonté (`dev` distingue deux disques montés tour à tour au même endroit). Le disque interne (« / ») a un
+    identifiant fixe : l'UUID du volume système change à chaque mise à
+    jour de macOS."""
+    if mount == "/":
+        return "MAC:ROOT", "Disque interne"
+    try:
+        out = subprocess.run(["diskutil", "info", "-plist", mount], capture_output=True, timeout=15,
+                             stdin=subprocess.DEVNULL).stdout
+        info = plistlib.loads(out) if out else {}
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException, ValueError):
+        info = {}
+    label = info.get("VolumeName") or Path(mount).name
+    uuid = info.get("VolumeUUID") or info.get("DiskUUID")
+    if uuid:
+        return f"UUID:{uuid}", label
+    return f"MNT:{mount}", label          # partage réseau (SMB, AFP) : identifié par son point de montage
+
+
 def volume_of(path: Path) -> tuple[str, str, Path]:
     """(identifiant stable du volume, libellé, racine de montage actuelle)."""
     path = path.resolve()
@@ -46,6 +70,13 @@ def volume_of(path: Path) -> tuple[str, str, Path]:
     mount = path
     while not os.path.ismount(mount) and mount != mount.parent:
         mount = mount.parent
+    if sys.platform == "darwin":
+        try:
+            dev = os.stat(mount).st_dev
+        except OSError:
+            dev = 0
+        serial, label = _mac_volume(str(mount), dev)
+        return serial, label, mount
     return f"MNT:{mount}", mount.name or str(mount), mount
 
 
@@ -54,6 +85,11 @@ def _available_roots() -> list[Path]:
         import string
 
         return [Path(f"{c}:\\") for c in string.ascii_uppercase if os.path.exists(f"{c}:\\")]
+    if sys.platform == "darwin":                # disques externes et partages : /Volumes/<nom>
+        try:
+            return [p for p in Path("/Volumes").iterdir() if p.is_dir() and not p.is_symlink()]
+        except OSError:
+            return []
     return []
 
 
