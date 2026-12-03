@@ -40,6 +40,8 @@ if ! ./configure \
   --disable-doc --disable-ffplay --disable-debug --disable-network \
   --extra-cflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
   --extra-ldflags="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET" \
+  --extra-libs="-liconv -lz -lbz2 -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+-framework CoreServices -framework VideoToolbox -framework AudioToolbox -framework Security" \
   ${EXTRA[@]+"${EXTRA[@]}"}; then           # (syntaxe compatible avec le bash 3.2 de macOS)
   echo "Échec de ./configure :" >&2
   tail -40 ffbuild/config.log >&2 || true
@@ -50,9 +52,9 @@ if ! ./configure \
 fi
 trap - ERR
 if ! make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1; then
-  grep -E "error:|Error [0-9]" make.log | head -30 >&2 || tail -40 make.log >&2
+  grep -E "error:|Error [0-9]|Undefined symbols|referenced from|ld: " make.log | head -30 >&2 || tail -40 make.log >&2
   if [ -n "${GITHUB_ACTIONS:-}" ]; then
-    echo "::error title=Compilation FFmpeg $VERSION en échec::$( (grep -E 'error:|Error [0-9]' make.log || tail -25 make.log) | head -20 | awk '{printf "%s%%0A", $0}')"
+    echo "::error title=Compilation FFmpeg $VERSION en échec::$( (grep -E 'Undefined symbols|  \"_|ld: |error:' make.log || tail -25 make.log) | head -25 | awk '{printf "%s%%0A", $0}')"
   fi
   exit 1
 fi
