@@ -5,7 +5,10 @@ Syntaxe de la barre unifiée :
   "phrase exacte"        -> phrase dite telle quelle
   -mot                   -> exclut les passages contenant ce mot
   projet:X  lieu:X  langue:fr  collection:X  tag:X  date:2015  date:2015..2018  date:2016-05
-  dit: / voir:           -> réservés (phase 2 : « voir: » interrogera l'index visuel)
+  dit: ...               -> uniquement dans la parole
+  voir: ...              -> uniquement dans les images (analyse visuelle SigLIP 2)
+  personne:"Nom"         -> apparitions d'une personnalité (visages) ; combinable avec des mots dits
+Sans préfixe, parole et images sont cherchées ensemble et fusionnées (Reciprocal Rank Fusion).
 """
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ from .auth_service import Session
 from .authorization import require, require_media_visible, visible_media_sql
 
 FILTER_KEYS = {"projet": "project", "lieu": "location", "langue": "language", "collection": "collection",
-               "tag": "tag", "date": "date", "dit": "speech", "voir": "visual"}
+               "tag": "tag", "date": "date", "personne": "person", "dit": "speech", "voir": "visual"}
 _TOKEN = re.compile(r'(-?)(?:(\w+):)?(?:"([^"]*)"|(\S+))', re.UNICODE)
 GROUP_GAP_MS = 15_000
 
@@ -32,10 +35,16 @@ class ParsedQuery:
     phrases: list[str] = field(default_factory=list)
     excluded: list[str] = field(default_factory=list)
     filters: dict[str, str] = field(default_factory=dict)
+    mode: str = "all"                     # all | speech (dit:) | visual (voir:)
 
     @property
     def has_text(self) -> bool:
         return bool(self.words or self.phrases)
+
+    @property
+    def free_text(self) -> str:
+        """Texte de la requête pour l'encodeur d'images (phrases et mots, sans filtres)."""
+        return " ".join(self.phrases + self.words)
 
     def fts(self) -> str:
         def q(s: str) -> str:
@@ -53,12 +62,15 @@ def parse_query(text: str) -> ParsedQuery:
     for neg, key, quoted, bare in _TOKEN.findall(text.strip()):
         value = quoted if quoted else bare
         if not key and bare.endswith(":") and bare[:-1].lower() in FILTER_KEYS:
-            continue                   # « voir: » isolé, suivi d'un espace
+            k0 = FILTER_KEYS[bare[:-1].lower()]
+            if k0 in ("speech", "visual"):
+                pq.mode = k0           # « voir: » isolé, suivi d'un espace
+            continue
         k = FILTER_KEYS.get(key.lower()) if key else None
         if key and k is None:          # « 10:30 » ou « http://... » : on garde le texte tel quel
             value = f"{key}:{value}"
         if k in ("speech", "visual"):
-            # dit:/voir: préfixent le reste du texte ; en phase 1 tout est cherché dans la parole
+            pq.mode = k                # dit:/voir: s'appliquent à toute la requête
             if value:
                 (pq.phrases if quoted else pq.words).append(value)
             continue
@@ -86,7 +98,7 @@ class Hit:
     end_ms: int
     snippet: str
     score: float
-    kind: str                 # "parole" | "métadonnées"
+    kind: str                 # "parole" | "image" | "parole + image" | "personne" | "métadonnées"
     n_hits: int = 1
     thumb: str | None = None
     project: str | None = None
@@ -135,13 +147,18 @@ class SearchService:
     def __init__(self, con: sqlite3.Connection, session: Session):
         self.con = con
         self.s = session
+        self.notes: list[str] = []      # messages à afficher (modèle indisponible, personnalité inconnue…)
 
     def search(self, text: str, limit: int = 300) -> list[Hit]:
         require(self.s, "search.use")
+        self.notes: list[str] = []
         pq = parse_query(text)
         acl, acl_args = visible_media_sql(self.con, self.s, "m")
         fsql, fargs = _filters_sql(pq)
         thumb = "(SELECT path FROM thumbnails t WHERE t.media_id=m.id ORDER BY ABS(t.ts_ms - {ts}) LIMIT 1)"
+
+        if "person" in pq.filters:
+            return self._person_hits(pq, acl, acl_args, fsql, fargs)[:limit]
 
         if not pq.has_text:
             if not pq.filters:
@@ -153,24 +170,14 @@ class SearchService:
             return [Hit(r["id"], r["title"] or r["file_name"], r["file_name"], 0, 0, "", 0.0, "métadonnées",
                         0, r["thumb"], r["project"], r["shot_date"]) for r in rows]
 
-        try:
-            rows = self.con.execute(
-                f"""SELECT s.media_id, s.start_ms, s.end_ms,
-                           snippet(fts_transcript, 0, '<b>', '</b>', '…', 14) AS snip,
-                           bm25(fts_transcript) AS bm25_score,
-                           m.title, m.file_name, m.project, m.shot_date
-                    FROM fts_transcript
-                    JOIN transcript_segments s ON s.id = fts_transcript.rowid
-                    JOIN media m ON m.id = s.media_id
-                    WHERE fts_transcript MATCH ? AND {acl}{fsql}
-                    ORDER BY bm25_score LIMIT 2000""",
-                (pq.fts(), *acl_args, *fargs)).fetchall()
-        except sqlite3.OperationalError as exc:
-            raise SearchError(f"Requête invalide : {exc}") from None
-
-        hits = self._group(rows)
+        speech = [] if pq.mode == "visual" else self._speech_hits(pq, acl, acl_args, fsql, fargs)
+        visual = [] if pq.mode == "speech" else self._visual_hits(pq, fsql, fargs)
+        hits = _fuse(speech, visual)
         for h in hits[:limit]:   # vignette la plus proche du passage (calculée ici : portable entre versions SQLite)
-            h.thumb = self._nearest_thumb(h.media_id, h.start_ms)
+            if h.thumb is None:
+                h.thumb = self._nearest_thumb(h.media_id, h.start_ms)
+        if pq.mode != "all":
+            return hits[:limit]
 
         # Correspondances dans les métadonnées (titre, projet, lieu, notes, nom de fichier, tags)
         terms = pq.phrases + pq.words
@@ -188,6 +195,101 @@ class SearchService:
                                 "Correspondance dans les métadonnées", 0.0, "métadonnées", 1, r["thumb"],
                                 r["project"], r["shot_date"]))
         return hits[:limit]
+
+    # ---------- Parole ----------
+    def _speech_rows(self, pq: ParsedQuery, acl: str, acl_args: tuple, fsql: str, fargs: list,
+                     media_id: int | None = None) -> list[sqlite3.Row]:
+        extra = " AND s.media_id=?" if media_id is not None else ""
+        try:
+            return self.con.execute(
+                f"""SELECT s.media_id, s.start_ms, s.end_ms,
+                           snippet(fts_transcript, 0, '<b>', '</b>', '…', 14) AS snip,
+                           bm25(fts_transcript) AS bm25_score,
+                           m.title, m.file_name, m.project, m.shot_date
+                    FROM fts_transcript
+                    JOIN transcript_segments s ON s.id = fts_transcript.rowid
+                    JOIN media m ON m.id = s.media_id
+                    WHERE fts_transcript MATCH ? AND {acl}{fsql}{extra}
+                    ORDER BY bm25_score LIMIT 2000""",
+                (pq.fts(), *acl_args, *fargs, *([media_id] if media_id is not None else []))).fetchall()
+        except sqlite3.OperationalError as exc:
+            raise SearchError(f"Requête invalide : {exc}") from None
+
+    def _speech_hits(self, pq, acl, acl_args, fsql, fargs) -> list[Hit]:
+        return self._group(self._speech_rows(pq, acl, acl_args, fsql, fargs))
+
+    # ---------- Images (SigLIP 2) ----------
+    def _visual_moments(self, pq: ParsedQuery, fsql: str, fargs: list, media_id: int | None = None):
+        from ..config import Settings
+        from .visual_search import has_frame_vectors, query_embedder, visual_moments
+
+        if not pq.has_text or not has_frame_vectors(self.con):
+            if pq.mode == "visual" and not has_frame_vectors(self.con):
+                self.notes.append("Aucune vidéo n'a encore d'analyse des images : cochez « Analyse visuelle » "
+                                  "à l'import ou lancez-la depuis la Bibliothèque.")
+            return []
+        settings = Settings.load()
+        try:
+            qvec = query_embedder(settings.cpu_threads).text(pq.free_text)
+        except Exception as exc:
+            self.notes.append(f"Recherche dans les images indisponible : {exc}")
+            return []
+        return visual_moments(self.con, self.s, qvec, settings.visual_threshold, settings.frame_every_s * 1000,
+                              fsql, tuple(fargs), media_id)
+
+    def _visual_hits(self, pq, fsql, fargs) -> list[Hit]:
+        meta = {}
+        out = []
+        for mo in self._visual_moments(pq, fsql, fargs):
+            if mo.media_id not in meta:
+                meta[mo.media_id] = self.con.execute(
+                    "SELECT title, file_name, project, shot_date FROM media WHERE id=?", (mo.media_id,)).fetchone()
+            r = meta[mo.media_id]
+            out.append(Hit(mo.media_id, r["title"] or r["file_name"], r["file_name"], mo.start_ms, mo.end_ms,
+                           f"Correspondance visuelle « {pq.free_text} » (score {mo.score:.3f})", mo.score, "image",
+                           mo.n, self._nearest_thumb(mo.media_id, mo.best_ts), r["project"], r["shot_date"]))
+        return out
+
+    # ---------- Personnalités (visages) ----------
+    def _person_moments(self, pq: ParsedQuery, fsql: str, fargs: list, media_id: int | None = None):
+        from ..config import Settings
+        from .person_service import PersonService
+        from .visual_search import face_moments
+
+        if not self.s.can("faces.search"):
+            self.notes.append("Votre rôle ne permet pas la recherche de personnalités.")
+            return [], []
+        ps = PersonService(self.con, self.s)
+        ids = ps.find_ids(pq.filters["person"])
+        if not ids:
+            self.notes.append(f"Aucune personnalité ne correspond à « {pq.filters['person']} » "
+                              "(onglet Personnalités).")
+            return [], []
+        names = [r[0] for r in self.con.execute(
+            f"SELECT name FROM persons WHERE id IN ({','.join('?' * len(ids))})", ids)]
+        settings = Settings.load()
+        moments = face_moments(self.con, self.s, ps.reference_vectors(ids), settings.face_threshold,
+                               settings.frame_every_s * 1000, fsql, tuple(fargs), media_id)
+        return moments, names
+
+    def _person_hits(self, pq, acl, acl_args, fsql, fargs) -> list[Hit]:
+        moments, names = self._person_moments(pq, fsql, fargs)
+        if pq.has_text and moments:
+            # « personne:X budget » : apparitions de X à moins de 30 s d'un passage où « budget » est dit
+            near = {}
+            for r in self._speech_rows(pq, acl, acl_args, fsql, fargs):
+                near.setdefault(r["media_id"], []).append((r["start_ms"], r["end_ms"]))
+            moments = [m for m in moments if any(a - 30_000 <= m.end_ms and m.start_ms <= b + 30_000
+                                                 for a, b in near.get(m.media_id, []))]
+        out = []
+        for mo in moments:
+            r = self.con.execute("SELECT title, file_name, project, shot_date FROM media WHERE id=?",
+                                 (mo.media_id,)).fetchone()
+            out.append(Hit(mo.media_id, r["title"] or r["file_name"], r["file_name"], mo.start_ms, mo.end_ms,
+                           f"{' / '.join(names)} — ressemblance {mo.score:.2f}", mo.score, "personne", mo.n,
+                           self._nearest_thumb(mo.media_id, mo.best_ts), r["project"], r["shot_date"]))
+        return out
+
 
     @staticmethod
     def _group(rows: list[sqlite3.Row]) -> list[Hit]:
@@ -220,15 +322,45 @@ class SearchService:
         return row[0] if row else None
 
     def occurrences(self, media_id: int, text: str) -> list[tuple[int, int]]:
-        """Plages [début, fin] d'une requête dans une vidéo : marqueurs de la timeline du lecteur."""
+        """Plages [début, fin] d'une requête dans une vidéo : marqueurs de la timeline du lecteur
+        (passages dits, moments visuels et apparitions de personnalités)."""
         require_media_visible(self.con, self.s, media_id)
+        self.notes = []
         pq = parse_query(text)
-        if not pq.has_text:
-            return []
+        out: list[tuple[int, int]] = []
         try:
-            return [(r[0], r[1]) for r in self.con.execute(
-                """SELECT s.start_ms, s.end_ms FROM fts_transcript
-                   JOIN transcript_segments s ON s.id=fts_transcript.rowid
-                   WHERE fts_transcript MATCH ? AND s.media_id=? ORDER BY s.start_ms""", (pq.fts(), media_id))]
-        except sqlite3.OperationalError:
+            if "person" in pq.filters:
+                moments, _ = self._person_moments(pq, "", [], media_id)
+                out += [(m.start_ms, m.end_ms) for m in moments]
+            elif pq.has_text:
+                acl, acl_args = visible_media_sql(self.con, self.s, "m")
+                if pq.mode != "visual":
+                    out += [(r["start_ms"], r["end_ms"]) for r in self._speech_rows(pq, acl, acl_args, "", [],
+                                                                                    media_id)]
+                if pq.mode != "speech":
+                    out += [(m.start_ms, m.end_ms) for m in self._visual_moments(pq, "", [], media_id)]
+        except SearchError:
             return []
+        return sorted(set(out))
+
+
+def _fuse(speech: list[Hit], visual: list[Hit], k: int = 60) -> list[Hit]:
+    """Reciprocal Rank Fusion : chaque liste est classée séparément (scores non comparables), puis un moment
+    trouvé à la fois dans la parole et dans l'image (même vidéo, à moins de 10 s) cumule les deux rangs."""
+    rrf: dict[int, float] = {}
+    for i, h in enumerate(speech):
+        rrf[id(h)] = 1.0 / (k + i + 1)
+    merged = list(speech)
+    for i, v in enumerate(visual):
+        score = 0.8 / (k + i + 1)
+        twin = next((h for h in speech if h.media_id == v.media_id and v.start_ms - 10_000 <= h.end_ms
+                     and h.start_ms <= v.end_ms + 10_000), None)
+        if twin is not None:
+            rrf[id(twin)] += score
+            if twin.kind == "parole":
+                twin.kind = "parole + image"
+            continue
+        rrf[id(v)] = score
+        merged.append(v)
+    merged.sort(key=lambda h: rrf[id(h)], reverse=True)
+    return merged
