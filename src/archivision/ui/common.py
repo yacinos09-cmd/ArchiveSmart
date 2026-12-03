@@ -1,6 +1,7 @@
 """Utilitaires partagés par les écrans."""
 from __future__ import annotations
 
+import sys
 import traceback
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from ..services.auth_service import AuthError
 from ..services.authorization import PermissionDenied
 
 RESOURCES = Path(__file__).resolve().parent / "resources"
+# Raccourci de la barre de recherche : Qt traduit « Ctrl » en touche Commande sur Mac
+SEARCH_SHORTCUT = "⌘K" if sys.platform == "darwin" else "Ctrl+K"
 
 
 def fmt_ms(ms: int | None, with_tenths: bool = True) -> str:

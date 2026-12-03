@@ -12,6 +12,11 @@ def connect(path: str | Path, *, load_vec: bool = False) -> sqlite3.Connection:
     con = sqlite3.connect(str(path), timeout=30, isolation_level=None)  # autocommit ; transactions explicites
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
+    if str(path) != ":memory:":
+        from ..config import share_path
+
+        p = Path(path)
+        share_path(*[q for q in (p, Path(f"{p}-wal"), Path(f"{p}-shm")) if q.exists()])
     con.execute("PRAGMA foreign_keys=ON")
     con.execute("PRAGMA synchronous=NORMAL")
     con.execute("PRAGMA busy_timeout=30000")

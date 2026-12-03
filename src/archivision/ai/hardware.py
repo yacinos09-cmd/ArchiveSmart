@@ -124,9 +124,29 @@ def resolve_profile(setting: str) -> str:
     return profile
 
 
+def machine_label() -> str:
+    """Description courte du processeur (affichée dans les réglages)."""
+    import platform
+    import sys
+
+    if sys.platform == "darwin":
+        chip = "Apple Silicon" if platform.machine() == "arm64" else "Mac Intel"
+        try:
+            import subprocess
+
+            brand = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                                   timeout=5).stdout.strip()
+            chip = brand or chip
+        except (OSError, ValueError):
+            pass
+        return chip
+    return platform.processor() or platform.machine()
+
+
 def system_summary() -> dict:
     vm = psutil.virtual_memory()
     return {
+        "machine": machine_label(),
         "cpu_count": os.cpu_count(),
         "ram_total_gb": round(vm.total / 2**30, 1),
         "gpu": gpu_info(),
