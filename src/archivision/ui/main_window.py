@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget, QLis
 
 from ..indexing import jobs as jobq
 from .admin_view import AdminView
+from .common import SEARCH_SHORTCUT
 from .context import AppContext
 from .library_view import LibraryView
 from .persons_view import PersonsView
@@ -39,7 +40,7 @@ class MainWindow(QMainWindow):
         self.searchbar = QLineEdit()
         self.searchbar.setObjectName("searchbar")
         self.searchbar.setPlaceholderText("Rechercher une phrase dite, ce qu'on voit (voir: port), une personnalité "
-                                          "(personne:Nom), un projet…   (Ctrl+K)")
+                                          f"(personne:Nom), un projet…   ({SEARCH_SHORTCUT})")
         self.searchbar.setClearButtonEnabled(True)
         self.searchbar.returnPressed.connect(self.run_search)
         self.searchbar.setEnabled(s.can("search.use"))
