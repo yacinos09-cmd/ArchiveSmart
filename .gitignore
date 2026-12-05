@@ -6,6 +6,7 @@ dist/
 *.egg-info/
 vendor/ffmpeg/*.exe
 vendor/models/*.onnx
+vendor/models/**/*.onnx
 .pytest_cache/
 vendor/ffmpeg/ffmpeg
 vendor/ffmpeg/ffprobe

@@ -13,11 +13,6 @@ if [ ! -x vendor/ffmpeg/ffmpeg ]; then
   echo "xcode-select --install)…"
   scripts/build_ffmpeg_macos.sh
 fi
-mkdir -p vendor/models
-base="https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models"
-[ -f vendor/models/face_detection_yunet_2023mar.onnx ] || \
-  curl -fsSL "$base/face_detection_yunet/face_detection_yunet_2023mar.onnx" -o vendor/models/face_detection_yunet_2023mar.onnx
-[ -f vendor/models/face_recognition_sface_2021dec.onnx ] || \
-  curl -fsSL "$base/face_recognition_sface/face_recognition_sface_2021dec.onnx" -o vendor/models/face_recognition_sface_2021dec.onnx
+python scripts/fetch_models.py
 echo
 echo "Environnement prêt. Lancer : scripts/run.sh"

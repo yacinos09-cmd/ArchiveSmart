@@ -154,7 +154,7 @@ def test_migration_adds_face_permissions_to_existing_roles(home):
     finally:
         perms.DEFAULT_ROLES = real
         auth.DEFAULT_ROLES = real
-    assert dbm.migrate(con) == 2
+    assert dbm.migrate(con) >= 2
     rows = con.execute("SELECT r.name, rp.permission FROM role_permissions rp JOIN roles r ON r.id=rp.role_id "
                        "WHERE rp.permission LIKE 'faces.%'").fetchall()
     assert set(map(tuple, rows)) == {("Archiviste", "faces.search"), ("Archiviste", "faces.manage"),

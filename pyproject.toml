@@ -1,6 +1,6 @@
 [project]
 name = "archivision"
-version = "0.2.0"
+version = "0.3.0"
 description = "Gestion, indexation et recherche intelligente d'archives vidéo (Windows, 100 % local)"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,7 +13,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gpu = ["nvidia-ml-py>=12.0"]
-# (la phase 2 utilise onnxruntime et tokenizers, déjà installés avec faster-whisper : pas de PyTorch)
+# (phases 2 et 3 : onnxruntime et tokenizers, déjà installés avec faster-whisper : pas de PyTorch)
 dev = ["pytest>=8", "pyinstaller>=6.6"]
 
 [project.scripts]
