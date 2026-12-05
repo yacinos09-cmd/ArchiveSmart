@@ -1,6 +1,8 @@
 import subprocess
 import urllib.request
 
+import numpy as np
+
 import pytest
 
 
@@ -92,3 +94,109 @@ def fake_vision(monkeypatch):
     vs._MODELS.pop("embedder", None)
     yield
     vs._MODELS.pop("embedder", None)
+
+
+# ---------------------------------------------------------------- phase 3
+ROOT = __import__("pathlib").Path(__file__).resolve().parents[1]
+VOICE_URL = "https://raw.githubusercontent.com/csukuangfj/sr-data/main/{}"
+
+
+@pytest.fixture(scope="session")
+def ocr_models():
+    """Modèles PP-OCRv3 dans vendor/models/ppocr-v3 (extraits une fois du paquet PyPI, comme la CI)."""
+    import os
+    import tempfile
+
+    from archivision.ai import model_files
+
+    d = ROOT / "vendor" / "models" / model_files.OCR_DIR
+    if not all((d / f).is_file() for f in model_files.OCR_FILES):
+        old = os.environ.get("ARCHIVISION_HOME")
+        os.environ["ARCHIVISION_HOME"] = tempfile.mkdtemp()
+        try:
+            src = model_files.ocr_dir()
+        except Exception as exc:
+            pytest.skip(f"modèles OCR indisponibles : {exc}")
+        finally:
+            if old is None:
+                os.environ.pop("ARCHIVISION_HOME", None)
+            else:
+                os.environ["ARCHIVISION_HOME"] = old
+        d.mkdir(parents=True, exist_ok=True)
+        for f in model_files.OCR_FILES:
+            (d / f).write_bytes((src / f).read_bytes())
+    return d
+
+
+@pytest.fixture(scope="session")
+def voice_model():
+    from archivision.ai import model_files
+
+    dst = ROOT / "vendor" / "models" / model_files.VOICE_MODEL
+    if not dst.is_file():
+        try:
+            model_files._download(model_files.VOICE_URL, dst)
+        except Exception as exc:
+            pytest.skip(f"modèle de voix indisponible : {exc}")
+    return dst
+
+
+@pytest.fixture(scope="session")
+def voice_wavs(tmp_path_factory):
+    """Vraies voix de trois personnes (jeu de test de sherpa-onnx, 16 kHz mono)."""
+    d = tmp_path_factory.mktemp("voices")
+    names = ["enroll/leijun-sr-1.wav", "enroll/leijun-sr-2.wav", "test/leijun-test-sr-1.wav",
+             "test/leijun-test-sr-2.wav", "test/fangjun-test-sr-1.wav", "enroll/fangjun-sr-2.wav"]
+    out = {}
+    for n in names:
+        try:
+            urllib.request.urlretrieve(VOICE_URL.format(n), d / n.split("/")[1])
+        except Exception:
+            pytest.skip("enregistrements de test indisponibles (hors ligne)")
+        out[n.split("/")[1][:-4]] = d / n.split("/")[1]
+    return out
+
+
+def _banner(path, text, corner=""):
+    import cv2
+
+    img = np.full((540, 960, 3), (90, 60, 40), np.uint8)
+    cv2.rectangle(img, (0, 430), (960, 500), (255, 255, 255), -1)
+    cv2.putText(img, text, (30, 478), cv2.FONT_HERSHEY_DUPLEX, 1.2, (20, 20, 20), 2, cv2.LINE_AA)
+    if corner:
+        cv2.putText(img, corner, (700, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.imwrite(str(path), img)
+
+
+@pytest.fixture(scope="session")
+def banner_video(tmp_path_factory):
+    """12 s : bandeau « Ahmed Hassan, Ministre de la Sante » (0-6 s) puis « PORT DE DJIBOUTI » (6-12 s)."""
+    d = tmp_path_factory.mktemp("ocr")
+    _banner(d / "a.png", "Ahmed Hassan, Ministre de la Sante", "JT 2016")
+    _banner(d / "b.png", "PORT DE DJIBOUTI", "JT 2016")
+    out = d / "journal_banderoles.mp4"
+    subprocess.run(["ffmpeg", "-nostdin", "-y", "-loop", "1", "-t", "6", "-r", "25", "-i", str(d / "a.png"),
+                    "-loop", "1", "-t", "6", "-r", "25", "-i", str(d / "b.png"),
+                    "-f", "lavfi", "-i", "sine=frequency=500:duration=12",
+                    "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]",
+                    "-map", "[v]", "-map", "2:a", "-c:v", "mpeg4", "-q:v", "2", "-c:a", "aac", "-shortest", str(out)],
+                   check=True, capture_output=True)
+    return out
+
+
+@pytest.fixture(scope="session")
+def dialogue_video(tmp_path_factory, voice_wavs):
+    """20 s de dialogue, 4 blocs de 5 s (= passages de la transcription de démonstration) :
+    Lei Jun, Fang Jun, Fang Jun, Lei Jun."""
+    d = tmp_path_factory.mktemp("dialogue")
+    blocks = [voice_wavs["leijun-test-sr-1"], voice_wavs["fangjun-test-sr-1"], voice_wavs["fangjun-sr-2"],
+              voice_wavs["leijun-test-sr-2"]]
+    args = ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "color=gray:s=320x240:d=20:r=25"]
+    for b in blocks:
+        args += ["-i", str(b)]
+    pads = "".join(f"[{i + 1}:a]aresample=16000,apad=whole_dur=5,atrim=0:5[a{i}];" for i in range(4))
+    out = d / "entretien.mp4"
+    subprocess.run(args + ["-filter_complex", pads + "[a0][a1][a2][a3]concat=n=4:v=0:a=1[a]",
+                           "-map", "0:v", "-map", "[a]", "-c:v", "mpeg4", "-c:a", "aac", "-shortest", str(out)],
+                   check=True, capture_output=True)
+    return out
