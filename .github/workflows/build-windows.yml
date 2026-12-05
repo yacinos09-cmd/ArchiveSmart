@@ -51,15 +51,8 @@ jobs:
           "$PWD\vendor\ffmpeg" | Out-File -Append $env:GITHUB_PATH
           & "$bin\ffmpeg.exe" -hide_banner -version | Select-Object -First 1
 
-      - name: Modèles visages (YuNet + SFace, OpenCV Zoo)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force vendor/models | Out-Null
-          $base = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models"
-          Invoke-WebRequest "$base/face_detection_yunet/face_detection_yunet_2023mar.onnx" -OutFile vendor/models/face_detection_yunet_2023mar.onnx
-          Invoke-WebRequest "$base/face_recognition_sface/face_recognition_sface_2021dec.onnx" -OutFile vendor/models/face_recognition_sface_2021dec.onnx
-          Get-ChildItem vendor/models | ForEach-Object { "{0,-42} {1,8:N1} Mo" -f $_.Name, ($_.Length / 1MB) }
-          if ((Get-Item vendor/models/face_recognition_sface_2021dec.onnx).Length -lt 30MB) { throw "Modèle SFace incomplet" }
+      - name: Modèles livrés (visages, texte à l'écran, voix)
+        run: python scripts/fetch_models.py
 
       - name: Dépendances
         run: |
