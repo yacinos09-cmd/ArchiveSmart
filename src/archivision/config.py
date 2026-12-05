@@ -89,6 +89,11 @@ class Settings:
     frame_every_s: int = 2                  # une image analysée toutes les N secondes
     visual_threshold: float = 0.07          # similarité SigLIP minimale (calibrée en CI : bonnes images ≥ 0,075)
     face_threshold: float = 0.40            # similarité SFace minimale (OpenCV conseille 0,363)
+    analyze_ocr_default: bool = False       # phase 3 : texte à l'écran
+    ocr_every_s: int = 4                    # lecture du texte à l'écran toutes les N secondes
+    analyze_voices_default: bool = False    # phase 3 : intervenants et voix
+    voice_threshold: float = 0.45           # similarité CAM++ minimale : même voix (mesurée : ≥ 0,48 / ≤ 0,43)
+    speaker_threshold: float = 0.45         # regroupement des passages d'une vidéo en intervenants
     extra: dict = field(default_factory=dict)
 
     @classmethod

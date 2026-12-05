@@ -11,12 +11,13 @@ PIPELINE: list[tuple[str, int, int]] = [
     ("probe", 1, 10),
     ("thumbs", 2, 20),
     ("transcribe", 3, 50),
-    ("visual", 4, 70),          # phase 2, seulement si l'analyse des images est cochée
+    ("visual", 4, 70),          # phase 2/3 : scènes, visages, texte à l'écran (si coché)
+    ("voices", 5, 60),          # phase 3 : intervenants et voix (si coché, après la transcription)
     ("finalize", 9, 80),
 ]
 MAX_ATTEMPTS = 3
 STEP_LABELS = {"probe": "Analyse du fichier", "thumbs": "Vignettes", "transcribe": "Transcription",
-               "visual": "Analyse des images", "finalize": "Finalisation"}
+               "visual": "Analyse des images", "voices": "Intervenants (voix)", "finalize": "Finalisation"}
 
 
 def enqueue_pipeline(con: sqlite3.Connection, media_id: int, reset: bool = False) -> None:
@@ -24,24 +25,30 @@ def enqueue_pipeline(con: sqlite3.Connection, media_id: int, reset: bool = False
     if reset:
         con.execute("DELETE FROM jobs WHERE media_id=?", (media_id,))
         con.execute("UPDATE media SET status='new' WHERE id=?", (media_id,))
-    row = con.execute("SELECT analyze_scenes, analyze_faces FROM media WHERE id=?", (media_id,)).fetchone()
-    visual = bool(row and (row[0] or row[1]))
+    row = con.execute("SELECT analyze_scenes, analyze_faces, analyze_ocr, analyze_voices FROM media WHERE id=?",
+                      (media_id,)).fetchone()
+    visual = bool(row and (row[0] or row[1] or row[2]))
+    voices = bool(row and row[3])
     for step, seq, prio in PIPELINE:
-        if step == "visual" and not visual:
+        if (step == "visual" and not visual) or (step == "voices" and not voices):
             continue
         con.execute("INSERT OR IGNORE INTO jobs(media_id, step, seq, priority) VALUES (?,?,?,?)",
                     (media_id, step, seq, prio))
 
 
+def enqueue_steps(con: sqlite3.Connection, media_id: int, steps: list[str]) -> None:
+    """Analyses demandées après coup (vidéo déjà indexée) : (re)met les étapes en file, puis la finalisation.
+    À appeler dans une transaction, après avoir positionné les options analyze_* de la vidéo."""
+    steps = [s for s in steps if s != "finalize"] + ["finalize"]
+    con.execute(f"DELETE FROM jobs WHERE media_id=? AND step IN ({','.join('?' * len(steps))})", (media_id, *steps))
+    for step in steps:
+        _, seq, prio = next(p for p in PIPELINE if p[0] == step)
+        # étape précédente non faite (transcription en attente) : l'ordre `seq` est respecté par claim_next
+        con.execute("INSERT INTO jobs(media_id, step, seq, priority) VALUES (?,?,?,?)", (media_id, step, seq, prio))
+
+
 def enqueue_visual(con: sqlite3.Connection, media_id: int) -> None:
-    """Analyse des images demandée après coup (vidéo déjà indexée) : (re)met l'étape en file, puis la
-    finalisation. À appeler dans une transaction, après avoir positionné analyze_scenes / analyze_faces."""
-    _, seq, prio = next(p for p in PIPELINE if p[0] == "visual")
-    con.execute("DELETE FROM jobs WHERE media_id=? AND step IN ('visual', 'finalize')", (media_id,))
-    con.execute("INSERT INTO jobs(media_id, step, seq, priority) VALUES (?,?,?,?)", (media_id, "visual", seq, prio))
-    _, seq, prio = next(p for p in PIPELINE if p[0] == "finalize")
-    con.execute("INSERT INTO jobs(media_id, step, seq, priority) VALUES (?,?,?,?)",
-                (media_id, "finalize", seq, prio))
+    enqueue_steps(con, media_id, ["visual"])
 
 
 def recover_interrupted(con: sqlite3.Connection) -> int:
