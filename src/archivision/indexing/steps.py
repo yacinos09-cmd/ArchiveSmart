@@ -30,6 +30,30 @@ class Context:
         self._fallback_note = ""
         self._embedder = None
         self._faces = None
+        self._ocr = None
+        self._voice = None
+
+    @property
+    def ocr(self):
+        """Lecture du texte à l'écran (PP-OCRv3), livrée avec l'application."""
+        if self._ocr is None:
+            from ..ai.ocr import OcrEngine
+
+            self._status("Préparation de la lecture du texte à l'écran…")
+            self._ocr = OcrEngine(self.settings.cpu_threads)
+            self._status("Lecture du texte à l'écran prête")
+        return self._ocr
+
+    @property
+    def voice(self):
+        """Signature vocale (CAM++), livrée avec l'application."""
+        if self._voice is None:
+            from ..ai.voice import make_voice_embedder
+
+            self._status("Préparation de la reconnaissance des voix…")
+            self._voice = make_voice_embedder(self.settings.cpu_threads)
+            self._status("Reconnaissance des voix prête")
+        return self._voice
 
     @property
     def embedder(self):
@@ -211,19 +235,22 @@ def step_transcribe(con, media_id, ctx, progress):
 
 
 def step_visual(con, media_id, ctx, progress):
-    """Analyse des images (option) : une image toutes les N secondes, décodée une seule fois, sert à la fois
-    aux vecteurs SigLIP 2 (recherche « voir: … ») et aux visages (recherche de personnalités)."""
+    """Analyses optionnelles des images, en une seule passe de décodage : une image toutes les N secondes sert
+    aux vecteurs SigLIP 2 (recherche « voir: … »), aux visages (personnalités) et à la lecture du texte à
+    l'écran (bandeaux, titres, panneaux)."""
     import numpy as np
 
     m = _media(con, media_id)
-    scenes, faces = bool(m["analyze_scenes"]), bool(m["analyze_faces"])
-    if not (scenes or faces) or not m["width"]:
+    scenes, faces, ocr = bool(m["analyze_scenes"]), bool(m["analyze_faces"]), bool(m["analyze_ocr"])
+    if not (scenes or faces or ocr) or not m["width"]:
         return
     src = _path(con, media_id)
     every = max(1, int(ctx.settings.frame_every_s))
-    width, height = ffmpeg.output_size(m["width"], m["height"], 640)
+    # texte à l'écran : 960 px de large pour lire les bandeaux (les autres analyses réduisent elles-mêmes)
+    width, height = ffmpeg.output_size(m["width"], m["height"], 960 if ocr else 640)
     embedder = ctx.embedder if scenes else None
     analyzer = ctx.faces if faces else None
+    reader = ctx.ocr if ocr else None
     thumb_dir = data_root() / "cache" / "thumbs" / str(media_id)
     thumb_dir.mkdir(parents=True, exist_ok=True)
     with Tx(con):
@@ -232,10 +259,19 @@ def step_visual(con, media_id, ctx, progress):
             con.execute("DELETE FROM thumbnails WHERE media_id=? AND path LIKE '%vis_%'", (media_id,))
         if faces:
             con.execute("DELETE FROM faces WHERE media_id=?", (media_id,))
+        if ocr:
+            con.execute("DELETE FROM screen_text WHERE media_id=?", (media_id,))
     expected = max(1, (m["duration_ms"] or 0) // (every * 1000) + 1)
     pending: list = []          # (ts, image) en attente d'encodage SigLIP
     face_rows: list = []
     last = [None]               # dernier vecteur conservé (images quasi identiques ignorées)
+    ocr_every = max(every, int(ctx.settings.ocr_every_s)) * 1000
+    tracker = None
+    if reader is not None:
+        from ..ai.ocr import ScreenTextTracker
+
+        tracker = ScreenTextTracker(ocr_every)
+    last_ocr = -10**9
 
     def flush_vectors():
         if not pending:
@@ -278,10 +314,64 @@ def step_visual(con, media_id, ctx, progress):
             pending.append((ts, img))
             if len(pending) >= 16:
                 flush_vectors()
+        if reader is not None and ts - last_ocr >= ocr_every:
+            tracker.add(ts, reader.read(img))
+            last_ocr = ts
         progress(min(0.99, (i + 1) / expected))
     if embedder is not None:
         flush_vectors()
     flush_faces()
+    if tracker is not None:
+        from ..ai.ocr import normalize
+
+        rows = [(media_id, o["start"], o["end"], o["text"], normalize(o["text"]), *o["box"], o["score"])
+                for o in tracker.finish()]
+        with Tx(con):
+            con.executemany("INSERT INTO screen_text(media_id, start_ms, end_ms, text, norm, x, y, w, h, score) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+
+
+def step_voices(con, media_id, ctx, progress):
+    """Intervenants (option) : signature vocale de chaque passage transcrit, puis regroupement des passages
+    par voix (« Intervenant 1, 2… »). Les voix des personnalités sont reconnues à la recherche."""
+    import numpy as np
+
+    from ..ai.transcriber import load_wav_16k_mono
+    from ..ai.voice import SAMPLE_RATE, cluster_speakers
+
+    m = _media(con, media_id)
+    if not m["analyze_voices"] or not m["audio_tracks"]:
+        return
+    segs = con.execute("SELECT id, start_ms, end_ms FROM transcript_segments WHERE media_id=? ORDER BY start_ms",
+                       (media_id,)).fetchall()
+    with Tx(con):
+        con.execute("DELETE FROM segment_voices WHERE media_id=?", (media_id,))
+    if not segs:
+        return
+    src = _path(con, media_id)
+    wav = data_root() / "cache" / "audio" / f"{media_id}_voices.wav"
+    try:
+        ffmpeg.extract_audio(src, wav)
+        audio = load_wav_16k_mono(wav)
+    finally:
+        wav.unlink(missing_ok=True)
+    progress(0.05)
+    embedder = ctx.voice
+    ids, vecs, durs = [], [], []
+    for i, s in enumerate(segs):
+        a = audio[int(s["start_ms"] * SAMPLE_RATE / 1000):int(s["end_ms"] * SAMPLE_RATE / 1000)]
+        if len(a) >= SAMPLE_RATE // 2:                       # moins d'une demi-seconde : pas de signature fiable
+            ids.append(s["id"])
+            vecs.append(embedder.embed(a))
+            durs.append(len(a) / SAMPLE_RATE)
+        progress(0.05 + 0.9 * (i + 1) / len(segs))
+    if not ids:
+        return
+    labels = cluster_speakers(np.stack(vecs), np.array(durs), ctx.settings.speaker_threshold)
+    with Tx(con):
+        con.executemany("INSERT INTO segment_voices(segment_id, media_id, speaker, vec) VALUES (?,?,?,?)",
+                        [(sid, media_id, int(lab) + 1, v.astype(np.float16).tobytes())
+                         for sid, lab, v in zip(ids, labels, vecs)])
 
 
 def step_finalize(con, media_id, ctx, progress):
@@ -294,6 +384,7 @@ STEPS: dict[str, Callable] = {
     "thumbs": step_thumbs,
     "transcribe": step_transcribe,
     "visual": step_visual,
+    "voices": step_voices,
     "finalize": step_finalize,
 }
 
