@@ -42,6 +42,16 @@ def selftest() -> int:
         import onnxruntime
         import tokenizers
         log_lines.append(f"onnxruntime {onnxruntime.__version__}, tokenizers {tokenizers.__version__}")
+        import numpy as np
+        from .ai.ocr import OcrEngine
+        from .ai.voice import VoiceEmbedder
+        ocr = OcrEngine(threads=1)
+        img = np.full((120, 400, 3), 255, np.uint8)
+        cv2.putText(img, "ARCHIVES 2016", (10, 75), cv2.FONT_HERSHEY_DUPLEX, 1.5, (0, 0, 0), 2)
+        read = " ".join(t.text for t in ocr.read(img))
+        log_lines.append(f"texte à l'écran OK (lu : « {read} »)")
+        voice = VoiceEmbedder(threads=1).embed(np.sin(np.arange(32000) / 8).astype(np.float32) * 0.1)
+        log_lines.append(f"voix OK (signature {voice.shape[0]} valeurs)")
         import PySide6.QtMultimedia
         import PySide6.QtWidgets
         log_lines.append(f"Qt {PySide6.QtWidgets.__name__}, {PySide6.QtMultimedia.__name__}")

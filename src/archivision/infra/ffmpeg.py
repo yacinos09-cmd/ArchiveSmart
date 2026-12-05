@@ -102,9 +102,12 @@ def probe(path: str | Path) -> dict:
     }
 
 
-def extract_audio(src: str | Path, dst_wav: str | Path, track: int = 0) -> None:
-    """Piste audio n° `track` -> WAV mono 16 kHz PCM (format attendu par Whisper)."""
-    _run([binary("ffmpeg"), "-nostdin", "-hide_banner", "-y", "-i", str(src), "-map", f"0:a:{track}",
+def extract_audio(src: str | Path, dst_wav: str | Path, track: int = 0, start_s: float = 0,
+                  duration_s: float | None = None) -> None:
+    """Piste audio n° `track` -> WAV mono 16 kHz PCM (format attendu par Whisper et la reconnaissance des voix).
+    `start_s` / `duration_s` : extrait seulement une partie (échantillon de voix)."""
+    cut = (["-ss", f"{start_s:.3f}"] if start_s else []) + (["-t", f"{duration_s:.3f}"] if duration_s else [])
+    _run([binary("ffmpeg"), "-nostdin", "-hide_banner", "-y", *cut, "-i", str(src), "-map", f"0:a:{track}",
           "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst_wav)])
 
 

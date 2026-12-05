@@ -179,6 +179,42 @@ class AdminService:
             raise AuthError("Une collection porte déjà ce nom.") from None
         return cur.lastrowid
 
+    def rename_collection(self, collection_id: int, name: str) -> None:
+        require(self.s, "collections.manage_acl")
+        name = name.strip()
+        if not name:
+            raise AuthError("Le nom de la collection est obligatoire.")
+        old = self.con.execute("SELECT name FROM collections WHERE id=?", (collection_id,)).fetchone()
+        if old is None:
+            raise AuthError("Collection introuvable.")
+        try:
+            with Tx(self.con):
+                self.con.execute("UPDATE collections SET name=? WHERE id=?", (name, collection_id))
+                audit(self.con, self.s, "collection.renamed", str(collection_id), f"« {old[0]} » -> « {name} »")
+        except sqlite3.IntegrityError:
+            raise AuthError("Une collection porte déjà ce nom.") from None
+
+    def delete_collection(self, collection_id: int, move_to: int | None = None) -> int:
+        """Supprime une collection. Ses vidéos ne sont jamais supprimées : elles passent dans `move_to`
+        (ou sans collection si None). Renvoie le nombre de vidéos déplacées."""
+        require(self.s, "collections.manage_acl")
+        row = self.con.execute("SELECT name FROM collections WHERE id=?", (collection_id,)).fetchone()
+        if row is None:
+            raise AuthError("Collection introuvable.")
+        if move_to == collection_id:
+            raise AuthError("Choisissez une autre collection de destination.")
+        if move_to is not None and not self.con.execute("SELECT 1 FROM collections WHERE id=?", (move_to,)).fetchone():
+            raise AuthError("Collection de destination introuvable.")
+        with Tx(self.con):
+            n = self.con.execute("UPDATE media SET collection_id=? WHERE collection_id=?",
+                                 (move_to, collection_id)).rowcount
+            self.con.execute("DELETE FROM collections WHERE id=?", (collection_id,))
+            dest = self.con.execute("SELECT name FROM collections WHERE id=?", (move_to,)).fetchone() if move_to \
+                else None
+            audit(self.con, self.s, "collection.deleted", row[0],
+                  f"{n} vidéo(s) déplacée(s) vers « {dest[0] if dest else 'aucune collection'} »")
+        return n
+
     def set_collection_restricted(self, collection_id: int, restricted: bool) -> None:
         require(self.s, "collections.manage_acl")
         with Tx(self.con):

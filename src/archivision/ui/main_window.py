@@ -39,8 +39,8 @@ class MainWindow(QMainWindow):
         ml = QVBoxLayout(main)
         self.searchbar = QLineEdit()
         self.searchbar.setObjectName("searchbar")
-        self.searchbar.setPlaceholderText("Rechercher une phrase dite, ce qu'on voit (voir: port), une personnalité "
-                                          f"(personne:Nom), un projet…   ({SEARCH_SHORTCUT})")
+        self.searchbar.setPlaceholderText("Rechercher une phrase dite, un bandeau (texte: ministre), ce qu'on voit "
+                                          f"(voir: port), une personnalité (personne:Nom)…   ({SEARCH_SHORTCUT})")
         self.searchbar.setClearButtonEnabled(True)
         self.searchbar.returnPressed.connect(self.run_search)
         self.searchbar.setEnabled(s.can("search.use"))

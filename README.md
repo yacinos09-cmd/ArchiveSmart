@@ -1,4 +1,4 @@
-# ArchiVision 0.2 — phase 2 : recherche dans les images et personnalités
+# ArchiVision 0.3 — phase 3 : texte à l'écran, intervenants et voix, visages fréquents
 
 [![Build Windows](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml/badge.svg)](https://github.com/yacinos09-cmd/ArchiveSmart/actions/workflows/build-windows.yml)
 
@@ -76,6 +76,29 @@ GitHub compile automatiquement l'application à chaque modification :
   *Gérer les personnalités et leurs photos* (Archiviste) ; les collections restreintes s'appliquent aussi aux
   résultats visuels ; recherches et ajouts de photos tracés dans le journal d'audit.
 
+### Nouveautés de la phase 3 (0.3)
+
+Trois nouvelles analyses, toujours **optionnelles** (cases à cocher à l'import, ou clic droit dans la
+Bibliothèque → *Analyses optionnelles…* pour les vidéos déjà importées), et 100 % hors ligne :
+
+- **Texte à l'écran** : les bandeaux (« Ahmed Hassan, ministre de la Santé »), titres, panneaux et cartons sont
+  lus (modèles PP-OCRv3, Apache 2.0) et deviennent cherchables, avec leur durée d'affichage. Sans préfixe, ils sont
+  cherchés avec la parole et les images ; `texte: ministre` limite au texte affiché. Accents et mots collés par la
+  lecture n'empêchent pas de retrouver un bandeau (« sante » trouve « Santé », « ministre » trouve
+  « MinistredelaSante »).
+- **Intervenants et voix** : chaque passage transcrit reçoit une signature vocale (CAM++, Apache 2.0), et les
+  passages sont regroupés par voix : le lecteur affiche *[Intervenant 1]*, *[Intervenant 2]*… ou le **nom** de la
+  personnalité si sa voix est connue. Pour apprendre une voix : dans la fiche de la personnalité, *Ajouter un
+  enregistrement de sa voix…* (10 s à 1 min où elle parle seule, audio ou vidéo), ou dans le lecteur, clic droit
+  sur un passage → *Cette voix est celle de…*. La recherche `personne:"Nom"` et l'onglet Personnalités trouvent
+  alors ses prises de parole **même quand elle n'est pas à l'image**.
+- **Visages fréquents** (onglet Personnalités) : regroupe les visages nets qui reviennent dans les vidéos et ne
+  correspondent à aucune fiche (« vu dans 47 vidéos »). *Nommer…* crée la fiche avec les meilleurs visages comme
+  photos de référence (ou complète une fiche existante) ; *Ignorer* écarte un figurant.
+- **Collections** (Administration → Collections et accès) : *Renommer…* et *Supprimer…*. Les vidéos d'une
+  collection supprimée ne sont jamais effacées : l'administrateur choisit la collection où les ranger (avertissement
+  si une collection restreinte risque de devenir visible). Tout est tracé dans le journal d'audit.
+
 ## Installation pour le développement (Windows 10/11 x64)
 
 1. Installer **Python 3.12 x64** (python.org, cocher « Add to PATH »).
@@ -123,7 +146,7 @@ python -m pytest -q
 | `C:\ProgramData\ArchiVision\library.db` (Mac : `/Users/Shared/ArchiVision/library.db`) | Base SQLite (WAL) : vidéos, transcriptions, comptes, audit |
 | `…\cache\thumbs\` | Vignettes |
 | `…\models\` | Modèles IA (Whisper, SigLIP 2) |
-| `…\persons\` | Photos de référence des personnalités |
+| `…\persons\` | Photos de référence des personnalités (les voix sont des signatures dans la base) |
 | `…\settings.json` | Réglages d'indexation |
 | `…\logs\` | `app.log`, `indexer.log` |
 
@@ -155,5 +178,9 @@ packaging/             PyInstaller, Inno Setup
 - Une seule piste audio transcrite (la première).
 - L'analyse des images tourne sur le processeur (ONNX Runtime) ; sa durée dépend de la machine et de
   l'intervalle choisi. Le seuil de recherche visuelle est réglable dans *Réglages*.
+- Texte à l'écran : alphabet latin (avec é, è, à), chiffres et sinogrammes ; l'écriture arabe n'est pas encore lue.
+  Lecture toutes les 4 s (réglable), en 960 px de large.
+- Voix : la signature est calculée par passage de transcription ; un passage où deux personnes parlent est
+  attribué à la voix dominante. Seuil de ressemblance des voix réglable (0,45 par défaut).
 - L'exécutable n'est pas signé : Windows SmartScreen affichera un avertissement (« Informations complémentaires »
   → « Exécuter quand même ») tant qu'aucun certificat de signature de code n'est utilisé.

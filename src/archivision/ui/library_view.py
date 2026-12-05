@@ -126,30 +126,37 @@ class ImportDialog(QDialog):
 
 
 class VisualOptions(QGroupBox):
-    """Options cochables de l'analyse des images (phase 2)."""
+    """Analyses optionnelles cochables (phases 2 et 3)."""
 
-    def __init__(self, settings: Settings, title: str = "Analyse des images (optionnelle, plus longue)"):
+    def __init__(self, settings: Settings, title: str = "Analyses optionnelles (plus longues)"):
         super().__init__(title)
         lay = QVBoxLayout(self)
         self.scenes = QCheckBox("Analyse visuelle : rechercher ce qu'on voit (objets, lieux, scènes)")
         self.faces = QCheckBox("Détection des visages : rechercher des personnalités")
+        self.ocr = QCheckBox("Texte à l'écran : lire les bandeaux, titres et panneaux")
+        self.voices = QCheckBox("Intervenants : distinguer qui parle et reconnaître les voix")
         self.scenes.setChecked(settings.analyze_scenes_default)
         self.faces.setChecked(settings.analyze_faces_default)
-        note = QLabel(f"Une image analysée toutes les {settings.frame_every_s} s. Le modèle visuel (~400 Mo) est "
-                      "téléchargé au premier usage ; la détection des visages fonctionne hors ligne.")
+        self.ocr.setChecked(settings.analyze_ocr_default)
+        self.voices.setChecked(settings.analyze_voices_default)
+        note = QLabel(f"Une image analysée toutes les {settings.frame_every_s} s (texte : toutes les "
+                      f"{max(settings.frame_every_s, settings.ocr_every_s)} s). Le modèle visuel (~400 Mo) est "
+                      "téléchargé au premier usage ; visages, texte et voix fonctionnent hors ligne.")
         note.setObjectName("muted")
         note.setWordWrap(True)
-        lay.addWidget(self.scenes)
-        lay.addWidget(self.faces)
-        lay.addWidget(note)
+        for w in (self.scenes, self.faces, self.ocr, self.voices, note):
+            lay.addWidget(w)
+
+    def any_checked(self) -> bool:
+        return any(c.isChecked() for c in (self.scenes, self.faces, self.ocr, self.voices))
 
 
 class VisualDialog(QDialog):
     def __init__(self, n: int, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Analyser les images")
+        self.setWindowTitle("Analyses optionnelles")
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel(f"Lancer l'analyse des images sur {n} vidéo(s) sélectionnée(s) :"))
+        lay.addWidget(QLabel(f"Lancer des analyses sur {n} vidéo(s) sélectionnée(s) :"))
         self.options = VisualOptions(Settings.load(), "Analyses à effectuer")
         self.options.scenes.setChecked(True)
         lay.addWidget(self.options)
@@ -307,7 +314,7 @@ class LibraryView(QWidget):
         from PySide6.QtGui import QAction
         s = self.ctx.session
         acts = [("Ouvrir dans le lecteur", self._open, s.can("media.play")),
-                ("Analyser les images (scènes, visages)…", self._visual, s.can("jobs.manage")),
+                ("Analyses optionnelles (images, visages, texte, voix)…", self._visual, s.can("jobs.manage")),
                 ("Indexer en priorité", self._urgent, s.can("jobs.manage")),
                 ("Réindexer", self._reindex, s.can("jobs.manage")),
                 ("Retirer de la bibliothèque", self._remove, s.can("library.delete"))]
@@ -362,14 +369,15 @@ class LibraryView(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         try:
+            o = dlg.options
             n = LibraryService(self.ctx.con, self.ctx.session).request_visual(
-                ids, dlg.options.scenes.isChecked(), dlg.options.faces.isChecked())
+                ids, o.scenes.isChecked(), o.faces.isChecked(), o.ocr.isChecked(), o.voices.isChecked())
         except Exception as exc:
             show_error(self, exc)
             return
         if n:
             self.ctx.indexer.start()
-            QMessageBox.information(self, "Analyse des images",
+            QMessageBox.information(self, "Analyses optionnelles",
                                     f"Analyse programmée pour {n} vidéo(s) : suivez-la dans l'onglet Indexation.")
         self.refresh()
 
@@ -401,7 +409,9 @@ class LibraryView(QWidget):
         if dlg.exec() != QDialog.Accepted:
             return
         files, coll, meta = dlg.files, dlg.collection.currentData(), dlg.meta()
-        scenes, faces = dlg.visual.scenes.isChecked(), dlg.visual.faces.isChecked()
+        v = dlg.visual
+        options = dict(analyze_scenes=v.scenes.isChecked(), analyze_faces=v.faces.isChecked(),
+                       analyze_ocr=v.ocr.isChecked(), analyze_voices=v.voices.isChecked())
         progress = QProgressDialog("Import en cours…", "Masquer", 0, len(files), self)
         progress.setWindowModality(Qt.WindowModal)
         progress.setMinimumDuration(300)
@@ -410,8 +420,7 @@ class LibraryView(QWidget):
             con = self.ctx.new_connection()
             try:
                 return LibraryService(con, self.ctx.session).import_files(
-                    files, coll, meta, progress=lambda i, n, name: worker.progress.emit(i, n, name),
-                    analyze_scenes=scenes, analyze_faces=faces)
+                    files, coll, meta, progress=lambda i, n, name: worker.progress.emit(i, n, name), **options)
             finally:
                 con.close()
 

@@ -1,21 +1,24 @@
-"""Écran Personnalités : fiches, photos de référence, recherche des apparitions dans les vidéos."""
+"""Écran Personnalités : fiches (photos et voix de référence), recherche des apparitions, visages fréquents."""
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListView, QListWidget,
-                               QListWidgetItem, QMessageBox, QPushButton, QSplitter, QTableWidget,
-                               QTableWidgetItem, QVBoxLayout, QWidget)
+                               QListWidgetItem, QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..config import Settings
 from ..services.person_service import PersonService
 from .common import Worker, fmt_ms, set_primary, show_error
 from .context import AppContext
 
-HELP = ("Ajoutez 2 à 5 photos nettes de la personnalité (de face, éclairage différent si possible), puis lancez "
-        "la recherche. Seules les vidéos analysées avec l'option « Détection des visages » sont parcourues. "
-        "Vérifiez toujours les résultats : la reconnaissance faciale peut se tromper.")
+HELP = ("Ajoutez 2 à 5 photos nettes de la personnalité (de face) et, si possible, un enregistrement de sa voix "
+        "(10 s à 1 min où elle parle seule), puis lancez la recherche. Sont parcourues les vidéos analysées avec "
+        "« Détection des visages » et/ou « Intervenants ». Vérifiez toujours les résultats : la reconnaissance "
+        "peut se tromper.")
+MEDIA_FILTER = ("Enregistrements (*.wav *.mp3 *.m4a *.aac *.flac *.ogg *.opus *.wma *.aif *.aiff *.mp4 *.mov *.mkv "
+                "*.avi *.mxf *.mts *.mpg *.wmv);;Tous les fichiers (*)")
 
 
 class PersonsView(QWidget):
@@ -84,6 +87,21 @@ class PersonsView(QWidget):
         prow.addStretch(1)
         rl.addLayout(prow)
 
+        rl.addWidget(QLabel("Voix de référence"))
+        self.voices = QListWidget()
+        self.voices.setFixedHeight(70)
+        rl.addWidget(self.voices)
+        vrow = QHBoxLayout()
+        self.add_voice_btn = QPushButton("Ajouter un enregistrement de sa voix…")
+        self.add_voice_btn.clicked.connect(self.add_voice)
+        self.rm_voice_btn = QPushButton("Retirer la voix")
+        self.rm_voice_btn.clicked.connect(self.remove_voice)
+        for b in (self.add_voice_btn, self.rm_voice_btn):
+            b.setVisible(self.manage)
+            vrow.addWidget(b)
+        vrow.addStretch(1)
+        rl.addLayout(vrow)
+
         srow = QHBoxLayout()
         self.search_btn = set_primary(QPushButton("Rechercher dans les vidéos"))
         self.search_btn.clicked.connect(self.search)
@@ -103,19 +121,26 @@ class PersonsView(QWidget):
         rl.addLayout(srow)
 
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Visage", "Vidéo", "Timecode", "Ressemblance", "Images"])
+        self.table.setHorizontalHeaderLabels(["Visage / voix", "Vidéo", "Timecode", "Ressemblance",
+                                              "Images / passages"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(76)
         self.table.setIconSize(QSize(72, 72))
-        self.table.setColumnWidth(0, 90)
+        self.table.setColumnWidth(0, 110)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for col in (2, 3, 4):
+            self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
         self.table.doubleClicked.connect(self._open)
         rl.addWidget(self.table, 1)
         split.addWidget(right)
         split.setSizes([260, 900])
-        QVBoxLayout(self).addWidget(split)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(split, "Fiches")
+        self.frequent = FrequentFacesView(ctx, self)
+        self.tabs.addTab(self.frequent, "Visages fréquents")
+        QVBoxLayout(self).addWidget(self.tabs)
         self.refresh()
 
     def svc(self) -> PersonService:
@@ -139,9 +164,11 @@ class PersonsView(QWidget):
 
     def _load(self, item, *_):
         enabled = item is not None
-        for w in (self.search_btn, self.add_btn, self.rm_btn, self.save_btn, self.del_btn):
+        for w in (self.search_btn, self.add_btn, self.rm_btn, self.save_btn, self.del_btn, self.add_voice_btn,
+                  self.rm_voice_btn):
             w.setEnabled(enabled)
         self.photos.clear()
+        self.voices.clear()
         self.table.setRowCount(0)
         self.summary.setText("")
         if not enabled:
@@ -158,6 +185,11 @@ class PersonsView(QWidget):
             it.setData(Qt.UserRole, ph["id"])
             it.setToolTip(ph["added_at"])
             self.photos.addItem(it)
+        for v in self.svc().voices(self.person["id"]):
+            it = QListWidgetItem(f"🎙  {v['label']}")
+            it.setData(Qt.UserRole, v["id"])
+            it.setToolTip(v["added_at"])
+            self.voices.addItem(it)
 
     def new(self):
         name, ok = QInputDialog.getText(self, "Nouvelle personnalité", "Nom (ex. « Ministre de la Santé ») :")
@@ -214,6 +246,34 @@ class PersonsView(QWidget):
             self.svc().remove_photo(it.data(Qt.UserRole))
             self.refresh(self.person["id"])
 
+    # ---------- Voix ----------
+    def add_voice(self):
+        if not self.person:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, f"Voix de {self.person['name']}", "", MEDIA_FILTER)
+        if not path:
+            return
+        start, ok = QInputDialog.getInt(self, "Échantillon de voix",
+                                        "À partir de quelle seconde parle-t-elle seule ? (1 minute est utilisée)",
+                                        0, 0, 36000)
+        if not ok:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.svc().add_voice_file(self.person["id"], path, start_s=start)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            show_error(self, exc)
+            return
+        QApplication.restoreOverrideCursor()
+        self.refresh(self.person["id"])
+
+    def remove_voice(self):
+        it = self.voices.currentItem()
+        if it is not None:
+            self.svc().remove_voice(it.data(Qt.UserRole))
+            self.refresh(self.person["id"])
+
     # ---------- Recherche ----------
     def search(self):
         if not self.person:
@@ -230,7 +290,7 @@ class PersonsView(QWidget):
         self.summary.setText(f"{len(self.hits)} apparition(s) dans {n_videos} vidéo(s). Double-clic : ouvrir.")
         self.table.setRowCount(len(self.hits))
         for i, h in enumerate(self.hits):
-            face = QTableWidgetItem("…")
+            face = QTableWidgetItem("…" if h.face_id else "🎙 voix")
             face.setData(Qt.UserRole, h.face_id)
             self.table.setItem(i, 0, face)
             extra = " · ".join(x for x in (h.project, h.shot_date) if x)
@@ -242,7 +302,7 @@ class PersonsView(QWidget):
 
     def _load_face_crops(self):
         """Vignettes des visages trouvés, extraites en arrière-plan (30 premiers résultats)."""
-        face_ids = [h.face_id for h in self.hits[:30]]
+        face_ids = [h.face_id for h in self.hits if h.face_id][:30]
 
         def job(_worker):
             con = self.ctx.new_connection()
@@ -255,7 +315,7 @@ class PersonsView(QWidget):
         def done(paths):
             for row in range(self.table.rowCount()):
                 item = self.table.item(row, 0)
-                p = paths.get(item.data(Qt.UserRole)) if item else None
+                p = paths.get(item.data(Qt.UserRole)) if item and item.data(Qt.UserRole) else None
                 if p:
                     item.setText("")
                     item.setIcon(QIcon(str(p)))
@@ -267,3 +327,178 @@ class PersonsView(QWidget):
     def _open(self, index):
         h = self.hits[index.row()]
         self.open_media.emit(h.media_id, max(0, h.start_ms - 1000), f'personne:"{self.person["name"]}"')
+
+
+class FrequentFacesView(QWidget):
+    """Visages qui reviennent souvent dans la bibliothèque sans correspondre à une personnalité connue."""
+
+    def __init__(self, ctx: AppContext, persons: PersonsView):
+        super().__init__()
+        self.ctx = ctx
+        self.persons = persons
+        self.manage = ctx.session.can("faces.manage")
+        self.clusters = []
+        lay = QVBoxLayout(self)
+        tip = QLabel("Regroupe les visages nets qui reviennent dans les vidéos analysées (« Détection des visages ») "
+                     "et ne correspondent à aucune personnalité. Nommez un groupe pour créer la fiche et retrouver "
+                     "toutes ses apparitions, ou ignorez-le (figurant, public…).")
+        tip.setObjectName("muted")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+        row = QHBoxLayout()
+        self.min_faces = QSpinBox()
+        self.min_faces.setRange(2, 500)
+        self.min_faces.setValue(4)
+        self.min_faces.setToolTip("Nombre minimal d'images où le visage apparaît")
+        self.run_btn = set_primary(QPushButton("Chercher les visages fréquents"))
+        self.run_btn.clicked.connect(self.discover)
+        self.status = QLabel("")
+        self.status.setObjectName("muted")
+        row.addWidget(QLabel("Apparitions minimum"))
+        row.addWidget(self.min_faces)
+        row.addWidget(self.run_btn)
+        row.addWidget(self.status, 1)
+        for w in (self.min_faces, self.run_btn):
+            w.setVisible(self.manage)
+        lay.addLayout(row)
+        self.grid = QListWidget()
+        self.grid.setViewMode(QListView.IconMode)
+        self.grid.setIconSize(QSize(112, 112))
+        self.grid.setResizeMode(QListView.Adjust)
+        self.grid.setMovement(QListView.Static)
+        self.grid.setSpacing(10)
+        self.grid.setWordWrap(True)
+        self.grid.itemDoubleClicked.connect(lambda _it: self.open_first())
+        lay.addWidget(self.grid, 1)
+        brow = QHBoxLayout()
+        self.name_btn = set_primary(QPushButton("Nommer…"))
+        self.name_btn.clicked.connect(self.name)
+        self.ignore_btn = QPushButton("Ignorer")
+        self.ignore_btn.clicked.connect(self.ignore)
+        self.open_btn = QPushButton("Voir la première apparition")
+        self.open_btn.clicked.connect(self.open_first)
+        for b in (self.name_btn, self.ignore_btn):
+            b.setVisible(self.manage)
+            brow.addWidget(b)
+        brow.addWidget(self.open_btn)
+        brow.addStretch(1)
+        lay.addLayout(brow)
+        self.reload()
+
+    def svc(self):
+        from ..services.face_cluster_service import FaceClusterService
+
+        return FaceClusterService(self.ctx.con, self.ctx.session)
+
+    def reload(self):
+        self.clusters = self.svc().list_clusters()
+        self.grid.clear()
+        for c in self.clusters:
+            it = QListWidgetItem(f"{c.n_videos} vidéo(s)\n{c.n_faces} image(s)")
+            it.setData(Qt.UserRole, c.id)
+            it.setToolTip("Double-clic : voir la première apparition")
+            self.grid.addItem(it)
+        self.status.setText(f"{len(self.clusters)} visage(s) fréquent(s) non identifié(s)." if self.clusters else "")
+        self._load_crops()
+
+    def _load_crops(self):
+        from ..services.person_service import PersonService
+
+        wanted = {c.id: c.face_ids[0] for c in self.clusters if c.face_ids}
+
+        def job(_worker):
+            con = self.ctx.new_connection()
+            try:
+                ps = PersonService(con, self.ctx.session)
+                return {cid: ps.face_crop(fid) for cid, fid in wanted.items()}
+            finally:
+                con.close()
+
+        def done(paths):
+            for i in range(self.grid.count()):
+                it = self.grid.item(i)
+                p = paths.get(it.data(Qt.UserRole))
+                if p:
+                    it.setIcon(QIcon(str(p)))
+
+        self._crops = Worker(job, self)
+        self._crops.done.connect(done)
+        self._crops.start()
+
+    def discover(self):
+        self.run_btn.setEnabled(False)
+        self.status.setText("Recherche en cours…")
+        min_faces = self.min_faces.value()
+
+        def job(_worker):
+            con = self.ctx.new_connection()
+            try:
+                from ..services.face_cluster_service import FaceClusterService
+
+                return len(FaceClusterService(con, self.ctx.session).discover(min_faces=min_faces))
+            finally:
+                con.close()
+
+        def done(_n):
+            self.run_btn.setEnabled(True)
+            self.reload()
+            if not self.clusters:
+                self.status.setText("Aucun visage fréquent non identifié (ou aucune vidéo analysée avec "
+                                    "« Détection des visages »).")
+
+        def failed(exc):
+            self.run_btn.setEnabled(True)
+            self.status.setText("")
+            show_error(self, exc)
+
+        self._job = Worker(job, self)
+        self._job.done.connect(done)
+        self._job.failed.connect(failed)
+        self._job.start()
+
+    def _current(self):
+        it = self.grid.currentItem()
+        return next((c for c in self.clusters if it and c.id == it.data(Qt.UserRole)), None)
+
+    def name(self):
+        c = self._current()
+        if c is None:
+            return
+        ps = PersonService(self.ctx.con, self.ctx.session)
+        persons = ps.list_persons()
+        new_label = "➕ Nouvelle personnalité…"
+        choice, ok = QInputDialog.getItem(self, "Nommer ce visage",
+                                          f"Visage vu dans {c.n_videos} vidéo(s). Qui est-ce ?",
+                                          [new_label] + [p["name"] for p in persons], 0, False)
+        if not ok:
+            return
+        try:
+            if choice == new_label:
+                name, ok = QInputDialog.getText(self, "Nouvelle personnalité", "Nom :")
+                if not ok or not name.strip():
+                    return
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                pid = self.svc().name_cluster(c.id, new_name=name)
+            else:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                pid = self.svc().name_cluster(c.id, person_id=next(p["id"] for p in persons if p["name"] == choice))
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            show_error(self, exc)
+            return
+        QApplication.restoreOverrideCursor()
+        self.reload()
+        self.persons.refresh(pid)
+        self.persons.tabs.setCurrentIndex(0)
+        self.persons.search()
+
+    def ignore(self):
+        c = self._current()
+        if c is not None:
+            self.svc().ignore_cluster(c.id)
+            self.reload()
+
+    def open_first(self):
+        c = self._current()
+        if c is not None and c.first_media is not None:
+            self.persons.open_media.emit(c.first_media, max(0, c.first_ts - 1000), "")

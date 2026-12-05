@@ -13,7 +13,8 @@ from .common import SEARCH_SHORTCUT, HtmlDelegate, fmt_ms, show_error, thumb
 from .context import AppContext
 
 HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>dit:</b> parole seule · "
-        "<b>voir:</b> images seules (ex. voir: foule devant un hôpital) · <b>personne:</b>\"Nom\" · "
+        "<b>voir:</b> images seules (ex. voir: foule devant un hôpital) · <b>texte:</b> texte affiché à l'écran "
+        "(bandeaux, titres) · <b>personne:</b>\"Nom\" (visage et voix) · "
         "<b>projet:</b>JT · <b>lieu:</b>Djibouti · <b>langue:</b>fr · <b>date:</b>2015..2018 · <b>tag:</b>…")
 COLS = ["", "Vidéo", "Timecode", "Extrait", "Type"]
 
@@ -50,7 +51,7 @@ class HitModel(QAbstractTableModel):
                 if h.kind == "métadonnées":
                     return "—"
                 rng = f"{fmt_ms(h.start_ms)}"
-                unit = "passages" if h.kind.startswith("parole") else "images"
+                unit = "images" if h.kind in ("image", "personne") else "passages"
                 return rng + (f"\n({h.n_hits} {unit})" if h.n_hits > 1 else "")
             if c == 3:
                 return h.snippet
@@ -118,9 +119,11 @@ class SearchView(QWidget):
         n_speech = sum(1 for h in hits if h.kind.startswith("parole"))
         n_videos = len({h.media_id for h in hits})
         n_image = sum(1 for h in hits if "image" in h.kind or h.kind == "personne")
+        n_screen = sum(1 for h in hits if "texte" in h.kind)
         notes = ("\n" + " ".join(svc.notes)) if svc.notes else ""
         self.summary.setText(f"{len(hits)} résultat(s) dans {n_videos} vidéo(s) — {n_speech} passage(s) parlé(s), "
-                             f"{n_image} moment(s) à l'image. Entrée ou double-clic : ouvrir au timecode.{notes}")
+                             f"{n_screen} texte(s) à l'écran, {n_image} moment(s) à l'image. "
+                             f"Entrée ou double-clic : ouvrir au timecode.{notes}")
         self.export_btn.setEnabled(bool(hits))
         if hits:
             self.table.selectRow(0)

@@ -276,6 +276,41 @@ class RolesTab(QWidget):
             self.refresh()
 
 
+class DeleteCollectionDialog(QDialog):
+    """Suppression d'une collection : choix de la destination de ses vidéos (jamais supprimées)."""
+
+    def __init__(self, coll: dict, others, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Supprimer la collection")
+        lay = QVBoxLayout(self)
+        n = coll["n_media"]
+        msg = QLabel(f"Supprimer la collection « {coll['name']} » ?\n\nSes {n} vidéo(s) restent dans la "
+                     "bibliothèque (fichiers, transcriptions et analyses conservés) et seront rangées dans :")
+        msg.setWordWrap(True)
+        lay.addWidget(msg)
+        self.target = QComboBox()
+        self.target.addItem("(aucune collection)", None)
+        for c in others:
+            self.target.addItem(c["name"] + ("  🔒" if c["restricted"] else ""), c["id"])
+        if coll["restricted"] and n:
+            restricted = [i for i in range(1, self.target.count()) if "🔒" in self.target.itemText(i)]
+            if restricted:
+                self.target.setCurrentIndex(restricted[0])
+            warn = QLabel("⚠ Cette collection est restreinte : sans collection ou dans une collection ouverte, ses "
+                          "vidéos deviendront visibles des rôles qui voient les vidéos non restreintes.")
+            warn.setWordWrap(True)
+            warn.setStyleSheet("color: #e0a030;")
+            lay.addWidget(self.target)
+            lay.addWidget(warn)
+        else:
+            lay.addWidget(self.target)
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.button(QDialogButtonBox.Ok).setText("Supprimer la collection")
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        lay.addWidget(btns)
+
+
 class CollectionsTab(QWidget):
     def __init__(self, ctx):
         super().__init__()
@@ -290,6 +325,14 @@ class CollectionsTab(QWidget):
         new = QPushButton("Nouvelle collection…")
         new.clicked.connect(self.new)
         ll.addWidget(new)
+        row0 = QHBoxLayout()
+        self.rename_btn = QPushButton("Renommer…")
+        self.rename_btn.clicked.connect(self.rename)
+        self.delete_btn = QPushButton("Supprimer…")
+        self.delete_btn.clicked.connect(self.delete)
+        row0.addWidget(self.rename_btn)
+        row0.addWidget(self.delete_btn)
+        ll.addLayout(row0)
         split.addWidget(left)
 
         right = QWidget()
@@ -373,6 +416,34 @@ class CollectionsTab(QWidget):
                 self.refresh(self.svc().create_collection(name))
             except Exception as exc:
                 show_error(self, exc)
+
+    def rename(self):
+        if not self.coll:
+            return
+        name, ok = QInputDialog.getText(self, "Renommer la collection", "Nouveau nom :", text=self.coll["name"])
+        if ok and name.strip() and name.strip() != self.coll["name"]:
+            try:
+                self.svc().rename_collection(self.coll["id"], name)
+            except Exception as exc:
+                show_error(self, exc)
+            self.refresh(self.coll["id"])
+
+    def delete(self):
+        if not self.coll:
+            return
+        dlg = DeleteCollectionDialog(self.coll, [c for c in self.svc().list_collections()
+                                                 if c["id"] != self.coll["id"]], self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            n = self.svc().delete_collection(self.coll["id"], dlg.target.currentData())
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        QMessageBox.information(self, "Collection supprimée",
+                                f"Collection « {self.coll['name']} » supprimée. {n} vidéo(s) déplacée(s) vers "
+                                f"« {dlg.target.currentText()} ». Aucun fichier vidéo n'a été touché.")
+        self.refresh()
 
     def add_acl(self):
         if not self.coll or self.target.currentData() is None:

@@ -182,6 +182,9 @@ class PlayerView(QWidget):
         self.transcript.setWordWrap(True)
         self.transcript.itemClicked.connect(lambda it: self.player.setPosition(it.data(Qt.UserRole)))
         self.transcript.itemDoubleClicked.connect(self.edit_segment)
+        self._spk, self._spk_names = {}, {}
+        self.transcript.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.transcript.customContextMenuRequested.connect(self._transcript_menu)
         rl.addWidget(self.transcript)
 
         split = QSplitter()
@@ -237,20 +240,89 @@ class PlayerView(QWidget):
         self.player.play()
         return True
 
+    def _speakers(self) -> tuple[dict[int, int], dict[int, str]]:
+        """(n° d'intervenant par passage, nom affiché par intervenant) si l'analyse des voix a été faite."""
+        spk = {r[0]: r[1] for r in self.ctx.con.execute(
+            "SELECT segment_id, speaker FROM segment_voices WHERE media_id=?", (self.media_id,))}
+        names = {}
+        if spk:
+            from ..services.person_service import PersonService
+
+            known = PersonService(self.ctx.con, self.ctx.session).speaker_names(self.media_id)
+            names = {n: known[n][0] if n in known else f"Intervenant {n}" for n in set(spk.values()) if n}
+        return spk, names
+
     def _fill_transcript(self, segs):
         self.transcript.clear()
         self._seg_starts = []
         terms = [t.lower() for t in self.query.replace('"', " ").split() if ":" not in t and not t.startswith("-")]
+        self._spk, self._spk_names = self._speakers()
+        prev = None
         for s in segs:
-            it = QListWidgetItem(f"{fmt_ms(s['start_ms'], False)}   {s['text']}")
+            who = self._spk.get(s["id"])
+            label = f"[{self._spk_names[who]}]  " if who and who != prev else ""
+            prev = who or prev
+            it = QListWidgetItem(f"{fmt_ms(s['start_ms'], False)}   {label}{s['text']}")
             it.setData(Qt.UserRole, s["start_ms"])
             it.setData(Qt.UserRole + 1, s["id"])
+            it.setData(Qt.UserRole + 2, s["text"])
             if terms and any(t in s["text"].lower() for t in terms):
                 it.setForeground(QColor("#ffc94d"))
             self.transcript.addItem(it)
             self._seg_starts.append(s["start_ms"])
         if not segs:
             self.transcript.addItem("(pas encore de transcription)")
+
+    def _transcript_menu(self, pos):
+        item = self.transcript.itemAt(pos)
+        seg_id = item.data(Qt.UserRole + 1) if item else None
+        who = self._spk.get(seg_id) if seg_id else None
+        menu = QMenu(self)
+        if item is not None and item.data(Qt.UserRole) is not None:
+            menu.addAction("Aller au passage", lambda: self.player.setPosition(item.data(Qt.UserRole)))
+        if seg_id and self.ctx.session.can("transcript.edit"):
+            menu.addAction("Corriger le texte…", lambda: self.edit_segment(item))
+        if who and self.ctx.session.can("faces.manage"):
+            menu.addSeparator()
+            menu.addAction(f"Cette voix ({self._spk_names.get(who, who)}) est celle de…",
+                           lambda: self._name_voice(who))
+        elif seg_id and self.ctx.session.can("faces.manage"):
+            act = menu.addAction("Voix non analysée (option « Intervenants » de la Bibliothèque)")
+            act.setEnabled(False)
+        if not menu.isEmpty():
+            menu.exec(self.transcript.mapToGlobal(pos))
+
+    def _name_voice(self, speaker: int):
+        """Associe un intervenant de la vidéo à une personnalité (existante ou nouvelle)."""
+        from ..services.person_service import PersonService
+
+        ps = PersonService(self.ctx.con, self.ctx.session)
+        persons = ps.list_persons()
+        new_label = "➕ Nouvelle personnalité…"
+        choices = [new_label] + [p["name"] for p in persons]
+        name, ok = QInputDialog.getItem(self, "Reconnaître cette voix",
+                                        f"Intervenant {speaker} : à quelle personnalité appartient cette voix ?",
+                                        choices, 0 if not persons else 1, False)
+        if not ok:
+            return
+        try:
+            if name == new_label:
+                name, ok = QInputDialog.getText(self, "Nouvelle personnalité", "Nom :")
+                if not ok or not name.strip():
+                    return
+                pid = ps.create(name)
+            else:
+                pid = next(p["id"] for p in persons if p["name"] == name)
+            ps.add_voice_from_speaker(pid, self.media_id, speaker)
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        segs = LibraryService(self.ctx.con, self.ctx.session).segments(self.media_id)
+        self._fill_transcript(segs)
+        QMessageBox.information(self, "Voix enregistrée",
+                                f"La voix de l'intervenant {speaker} est enregistrée pour « {name} ». "
+                                "Ses prises de parole seront retrouvées dans toutes les vidéos analysées "
+                                "(option « Intervenants »).")
 
     def stop(self):
         self.player.stop()
@@ -351,11 +423,13 @@ class PlayerView(QWidget):
         seg_id = item.data(Qt.UserRole + 1)
         if seg_id is None or not self.ctx.session.can("transcript.edit"):
             return
-        current = item.text().split("   ", 1)[-1]
+        current = item.data(Qt.UserRole + 2) or item.text().split("   ", 1)[-1]
         text, ok = QInputDialog.getMultiLineText(self, "Corriger la transcription", "Texte :", current)
         if ok and text.strip() and text.strip() != current:
             try:
                 LibraryService(self.ctx.con, self.ctx.session).edit_segment(seg_id, text)
-                item.setText(f"{fmt_ms(item.data(Qt.UserRole), False)}   {text.strip()}")
+                label = item.text().split("   ", 1)[-1][:-len(current)] if item.text().endswith(current) else ""
+                item.setText(f"{fmt_ms(item.data(Qt.UserRole), False)}   {label}{text.strip()}")
+                item.setData(Qt.UserRole + 2, text.strip())
             except Exception as exc:
                 show_error(self, exc)

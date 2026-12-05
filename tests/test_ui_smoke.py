@@ -111,3 +111,58 @@ def test_persons_page_and_visual_options(qapp, con, admin, colour_face_video, fa
     qapp.processEvents()
     assert win.stack.currentWidget() is win.player and win.player.timeline.markers
     win.close()
+
+
+def test_phase3_screens(qapp, con, admin, dialogue_video, voice_model, voice_wavs):
+    """Options d'import, intervenants dans le lecteur, « Cette voix est celle de… », visages fréquents,
+    renommage et suppression de collections."""
+    from archivision.config import db_path
+    from archivision.indexing import jobs as jobq
+    from archivision.indexing.supervisor import IndexerProcess, run_indexer
+    from archivision.services.admin_service import AdminService
+    from archivision.services.library_service import LibraryService
+    from archivision.services.person_service import PersonService
+    from archivision.ui.context import AppContext
+    from archivision.ui.library_view import ImportDialog
+    from archivision.ui.main_window import MainWindow
+
+    dlg = ImportDialog([])
+    assert not dlg.visual.ocr.isChecked() and not dlg.visual.voices.isChecked()       # options décochées
+    adm = AdminService(con, admin)
+    coll = adm.create_collection("Entretiens")
+    lib = LibraryService(con, admin)
+    lib.import_files([dialogue_video], collection_id=coll, analyze_voices=True)
+    run_indexer(str(db_path()), threading.Event(), once=True)
+    mid = lib.list_media()[0]["id"]
+    ps = PersonService(con, admin)
+    ps.add_voice_file(ps.create("Lei Jun"), voice_wavs["leijun-sr-2"])
+
+    jobq.set_paused(con, True)
+    win = MainWindow(AppContext(db_path(), con, admin, IndexerProcess(db_path())))
+    win.resize(1400, 860)
+    win.show()
+    win.open_media(mid, 0, "")
+    qapp.processEvents()
+    lines = [win.player.transcript.item(i).text() for i in range(win.player.transcript.count())]
+    assert "[Lei Jun]" in lines[0] and "[Intervenant 2]" in lines[1] and "[" not in lines[2], lines
+    assert "[Lei Jun]" in lines[3]
+    shots = os.environ.get("ARCHIVISION_SHOTS")
+    if shots:
+        win.grab().save(os.path.join(shots, "player_voices.png"))
+
+    win.show_page("persons")
+    page = win.persons
+    assert page.tabs.count() == 2 and page.voices.count() == 1
+    page.tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    assert page.frequent.grid.count() == 0                    # aucun visage analysé dans cette vidéo
+
+    win.show_page("admin")
+    tab = next(win.pages["admin"].findChild(QtWidgets.QTabWidget).widget(i)
+               for i in range(win.pages["admin"].findChild(QtWidgets.QTabWidget).count())
+               if type(win.pages["admin"].findChild(QtWidgets.QTabWidget).widget(i)).__name__ == "CollectionsTab")
+    assert tab.rename_btn.isEnabled() and tab.delete_btn.isEnabled()
+    adm.rename_collection(coll, "Entretiens 2019")
+    tab.refresh()
+    assert "Entretiens 2019" in tab.list.item(0).text()
+    win.close()
