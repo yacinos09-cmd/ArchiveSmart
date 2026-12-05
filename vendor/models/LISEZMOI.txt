@@ -1,4 +1,6 @@
-Modèles de visages livrés avec ArchiVision (téléchargés automatiquement par la compilation GitHub) :
-  face_detection_yunet_2023mar.onnx   (OpenCV Zoo, licence MIT)
-  face_recognition_sface_2021dec.onnx (OpenCV Zoo, licence Apache 2.0)
-Le modèle SigLIP 2 (recherche visuelle) est téléchargé au premier usage dans C:\ProgramData\ArchiVision\models.
+Modèles livrés avec ArchiVision (téléchargés par la compilation GitHub : python scripts/fetch_models.py) :
+  face_detection_yunet_2023mar.onnx                   visages, détection (OpenCV Zoo, licence MIT)
+  face_recognition_sface_2021dec.onnx                 visages, reconnaissance (OpenCV Zoo, licence Apache 2.0)
+  ppocr-v3/det.onnx, ppocr-v3/rec.onnx                texte à l'écran, PP-OCRv3 (PaddleOCR / RapidOCR, Apache 2.0)
+  3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx   voix, CAM++ (3D-Speaker, Apache 2.0)
+Le modèle SigLIP 2 (recherche visuelle, ~400 Mo) est téléchargé au premier usage dans le dossier models des données.
