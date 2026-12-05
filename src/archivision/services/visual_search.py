@@ -130,6 +130,70 @@ def face_moments(con: sqlite3.Connection, session: Session, refs: np.ndarray, th
     return group_moments(mids[idx], ts[idx], sims[idx], ids[idx], gap_ms=every_ms * 3, span_ms=every_ms)
 
 
+def _voice_matrix(con: sqlite3.Connection):
+    """(segment_ids, media_ids, début, fin, intervenant, vecteurs) des passages ayant une signature vocale."""
+    sig = con.execute("SELECT COUNT(*), IFNULL(MAX(segment_id), 0), IFNULL(SUM(speaker), 0) "
+                      "FROM segment_voices").fetchone()
+    key = (_db_key(con), "segment_voices")
+    with _LOCK:
+        hit = _CACHE.get(key)
+        if hit and hit[0] == tuple(sig):
+            return hit[1]
+        rows = con.execute("""SELECT sv.segment_id, sv.media_id, s.start_ms, s.end_ms, IFNULL(sv.speaker, 0), sv.vec
+                              FROM segment_voices sv JOIN transcript_segments s ON s.id = sv.segment_id
+                              ORDER BY sv.segment_id""").fetchall()
+        if rows:
+            cols = [np.fromiter((r[k] for r in rows), np.int64, len(rows)) for k in range(5)]
+            vecs = np.stack([np.frombuffer(r[5], np.float16) for r in rows]).astype(np.float32)
+        else:
+            cols = [np.zeros(0, np.int64)] * 5
+            vecs = np.zeros((0, 1), np.float32)
+        data = (*cols, vecs)
+        _CACHE[key] = (tuple(sig), data)
+        return data
+
+
+def voice_moments(con: sqlite3.Connection, session: Session, refs: np.ndarray, threshold: float,
+                  filters_sql: str = "", filters_args: tuple = (), media_id: int | None = None) -> list[Moment]:
+    """Passages dont la voix ressemble à au moins un échantillon de référence (similarité CAM++ ≥ seuil).
+    Les passages voisins d'une même vidéo sont regroupés (écart ≤ 5 s)."""
+    ids, mids, starts, ends, _spk, vecs = _voice_matrix(con)
+    if len(ids) == 0 or len(refs) == 0 or vecs.shape[1] != refs.shape[1]:
+        return []
+    sims = (vecs @ refs.astype(np.float32).T).max(axis=1)
+    mask = sims >= threshold
+    if media_id is not None:
+        mask &= mids == media_id
+    idx = np.nonzero(mask)[0]
+    allowed = _visible(con, session, mids[idx], filters_sql, filters_args)
+    idx = np.array([i for i in idx if int(mids[i]) in allowed], dtype=np.int64)
+    out: list[Moment] = []
+    cur: Moment | None = None
+    for k in sorted(idx, key=lambda i: (int(mids[i]), int(starts[i]))):
+        mid, a, b, s = int(mids[k]), int(starts[k]), int(ends[k]), float(sims[k])
+        if cur and cur.media_id == mid and a - cur.end_ms <= 5000:
+            cur.end_ms = max(cur.end_ms, b)
+            cur.n += 1
+            if s > cur.score:
+                cur.score, cur.best_ts, cur.best_id = s, a, int(ids[k])
+            continue
+        cur = Moment(mid, a, b, s, 1, a, int(ids[k]))
+        out.append(cur)
+    out.sort(key=lambda m: m.score, reverse=True)
+    return out
+
+
+def speaker_profiles(con: sqlite3.Connection, media_id: int) -> dict[int, np.ndarray]:
+    """Signature moyenne de chaque intervenant d'une vidéo (pour reconnaître une personnalité connue)."""
+    from ..ai.vision import l2norm
+
+    groups: dict[int, list[np.ndarray]] = {}
+    for spk, vec in con.execute("SELECT speaker, vec FROM segment_voices WHERE media_id=? AND speaker IS NOT NULL",
+                                (media_id,)):
+        groups.setdefault(spk, []).append(np.frombuffer(vec, np.float16).astype(np.float32))
+    return {k: l2norm(np.mean(v, axis=0)) for k, v in groups.items()}
+
+
 # Modèles partagés dans le processus de l'interface (chargés à la première recherche)
 _MODELS: dict = {}
 
@@ -150,3 +214,12 @@ def face_analyzer():
 
             _MODELS["faces"] = FaceAnalyzer()
         return _MODELS["faces"]
+
+
+def voice_embedder():
+    with _LOCK:
+        if "voice" not in _MODELS:
+            from ..ai.voice import make_voice_embedder
+
+            _MODELS["voice"] = make_voice_embedder()
+        return _MODELS["voice"]
