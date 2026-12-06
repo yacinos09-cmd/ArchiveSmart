@@ -166,3 +166,60 @@ def test_phase3_screens(qapp, con, admin, dialogue_video, voice_model, voice_wav
     tab.refresh()
     assert "Entretiens 2019" in tab.list.item(0).text()
     win.close()
+
+
+def test_search_filters_and_reveal(qapp, con, admin, sample_video, tmp_path, monkeypatch):
+    """Menus année / collection avant la recherche, et « Ouvrir le dossier du fichier » sur un résultat."""
+    import shutil
+
+    from archivision.config import db_path
+    from archivision.indexing import jobs as jobq
+    from archivision.indexing.supervisor import IndexerProcess, run_indexer
+    from archivision.services.admin_service import AdminService
+    from archivision.services.library_service import LibraryService
+    from archivision.ui import search_view
+    from archivision.ui.context import AppContext
+    from archivision.ui.main_window import MainWindow
+
+    adm = AdminService(con, admin)
+    jt, rep = adm.create_collection("JT"), adm.create_collection("Reportages")
+    copy = tmp_path / "copie.mp4"
+    shutil.copy(sample_video, copy)
+    copy.write_bytes(copy.read_bytes() + b"\0")
+    lib = LibraryService(con, admin)
+    lib.import_files([sample_video], jt, {"shot_date": "2015-06-01"})
+    lib.import_files([copy], rep, {"shot_date": "2019-03-12"})
+    run_indexer(str(db_path()), threading.Event(), once=True)
+
+    jobq.set_paused(con, True)
+    win = MainWindow(AppContext(db_path(), con, admin, IndexerProcess(db_path())))
+    win.resize(1400, 860)
+    win.show()
+    assert [win.year_combo.itemText(i) for i in range(win.year_combo.count())] == ["Toutes les années", "2019",
+                                                                                   "2015"]
+    assert [win.coll_combo.itemText(i) for i in range(win.coll_combo.count())] == ["Toutes les collections", "JT",
+                                                                                   "Reportages"]
+    win.searchbar.setText("hôpital")
+    win.run_search()
+    assert len({h.media_id for h in win.search.model.hits}) == 2
+    win.year_combo.setCurrentIndex(win.year_combo.findText("2019"))          # relance automatique
+    assert {h.file_name for h in win.search.model.hits} == {"copie.mp4"}
+    assert "[2019]" in win.search.summary.text()
+    win.year_combo.setCurrentIndex(0)
+    win.coll_combo.setCurrentIndex(win.coll_combo.findText("JT"))
+    assert {h.file_name for h in win.search.model.hits} == {sample_video.name}
+    shots = os.environ.get("ARCHIVISION_SHOTS")
+    if shots:
+        win.grab().save(os.path.join(shots, "search_filters.png"))
+
+    opened = []
+    monkeypatch.setattr(search_view, "reveal_in_folder", opened.append)
+    assert win.search.reveal_btn.isVisible() and win.search.reveal_btn.isEnabled()
+    win.search.reveal_btn.click()
+    assert opened == [sample_video]
+    adm.create_collection("Nouvelle")                                         # relue à l'ouverture du menu
+    lib.update_metadata(lib.list_media()[0]["id"], {"collection_id": con.execute(
+        "SELECT id FROM collections WHERE name='Nouvelle'").fetchone()[0]})
+    win.coll_combo.reload()
+    assert win.coll_combo.findText("Nouvelle") > 0
+    win.close()
