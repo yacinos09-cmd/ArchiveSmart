@@ -1,6 +1,6 @@
 [project]
 name = "archivision"
-version = "0.3.0"
+version = "0.3.1"
 description = "Gestion, indexation et recherche intelligente d'archives vidéo (Windows, 100 % local)"
 requires-python = ">=3.11"
 dependencies = [

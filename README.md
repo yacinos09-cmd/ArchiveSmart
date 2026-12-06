@@ -99,6 +99,15 @@ Bibliothèque → *Analyses optionnelles…* pour les vidéos déjà importées)
   collection supprimée ne sont jamais effacées : l'administrateur choisit la collection où les ranger (avertissement
   si une collection restreinte risque de devenir visible). Tout est tracé dans le journal d'audit.
 
+### 0.3.1
+
+- **Menus avant la recherche** : à gauche de la barre de recherche, *Toutes les années* / une année de tournage, et
+  *Toutes les collections* / une collection. Seules les années et collections des vidéos que l'utilisateur a le
+  droit de voir sont proposées ; changer un menu relance la recherche affichée.
+- **Ouvrir le dossier du fichier** (Mac : *Afficher dans le Finder*) : bouton au-dessus des résultats et clic droit
+  sur un résultat ; ouvre le dossier de la vidéo sur le disque avec le fichier sélectionné. Réservé aux rôles qui
+  ont le droit *Copier le fichier original* (Administrateur, Archiviste par défaut) et tracé dans le journal d'audit.
+
 ## Installation pour le développement (Windows 10/11 x64)
 
 1. Installer **Python 3.12 x64** (python.org, cocher « Add to PATH »).

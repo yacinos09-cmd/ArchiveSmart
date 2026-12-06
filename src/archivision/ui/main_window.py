@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
-                               QStackedWidget, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QStackedWidget, QVBoxLayout, QWidget)
 
 from ..indexing import jobs as jobq
 from .admin_view import AdminView
@@ -16,6 +16,38 @@ from .player_view import PlayerView
 from .queue_view import QueueView
 from .search_view import SearchView
 from .settings_view import SettingsView
+
+
+class FacetCombo(QComboBox):
+    """Menu déroulant dont la liste est relue à chaque ouverture (nouvelles vidéos, collections renommées…)."""
+
+    def __init__(self, all_label: str, loader, tooltip: str):
+        super().__init__()
+        self.all_label = all_label
+        self.loader = loader                     # () -> [(valeur, libellé), ...]
+        self.setToolTip(tooltip)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.reload()
+
+    def reload(self):
+        cur = self.currentData()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem(self.all_label, None)
+        try:
+            for value, label in self.loader():
+                self.addItem(label, value)
+        except Exception:                        # droits insuffisants : seul « Toutes » reste proposé
+            pass
+        i = self.findData(cur)
+        self.setCurrentIndex(i if i >= 0 else 0)
+        self.blockSignals(False)
+        if self.currentData() != cur:
+            self.currentIndexChanged.emit(self.currentIndex())
+
+    def showPopup(self):
+        self.reload()
+        super().showPopup()
 
 
 class MainWindow(QMainWindow):
@@ -37,6 +69,15 @@ class MainWindow(QMainWindow):
 
         main = QWidget()
         ml = QVBoxLayout(main)
+        top = QHBoxLayout()
+        self.year_combo = FacetCombo("Toutes les années", lambda: [(y, str(y)) for y in self._facets()[0]],
+                                     "Limiter la recherche aux vidéos tournées cette année-là")
+        self.coll_combo = FacetCombo("Toutes les collections", lambda: self._facets()[1],
+                                     "Limiter la recherche à une collection")
+        for c in (self.year_combo, self.coll_combo):
+            c.setEnabled(s.can("search.use"))
+            c.currentIndexChanged.connect(self._filters_changed)
+            top.addWidget(c)
         self.searchbar = QLineEdit()
         self.searchbar.setObjectName("searchbar")
         self.searchbar.setPlaceholderText("Rechercher une phrase dite, un bandeau (texte: ministre), ce qu'on voit "
@@ -44,7 +85,8 @@ class MainWindow(QMainWindow):
         self.searchbar.setClearButtonEnabled(True)
         self.searchbar.returnPressed.connect(self.run_search)
         self.searchbar.setEnabled(s.can("search.use"))
-        ml.addWidget(self.searchbar)
+        top.addWidget(self.searchbar, 1)
+        ml.addLayout(top)
         self.stack = QStackedWidget()
         ml.addWidget(self.stack)
         outer.addWidget(main, 1)
@@ -105,10 +147,24 @@ class MainWindow(QMainWindow):
                 self.nav.setCurrentRow(i)
                 return
 
+    def _facets(self):
+        from ..services.search_service import SearchService
+
+        return SearchService(self.ctx.con, self.ctx.session).facets()
+
+    def search_filters(self) -> dict:
+        return {"year": self.year_combo.currentData(), "collection_id": self.coll_combo.currentData(),
+                "collection_name": self.coll_combo.currentText() if self.coll_combo.currentData() else None}
+
     def run_search(self):
         if self.search and self.searchbar.text().strip():
             self.show_page("search")
-            self.search.run(self.searchbar.text())
+            self.search.run(self.searchbar.text(), **self.search_filters())
+
+    def _filters_changed(self, *_):
+        # Nouveau filtre : on relance la recherche affichée, s'il y en a une
+        if self.search and self.search.query and self.stack.currentWidget() is self.search:
+            self.search.run(self.search.query, **self.search_filters())
 
     def open_media(self, media_id: int, position_ms: int, query: str):
         if self.player and self.player.load(media_id, position_ms, query):

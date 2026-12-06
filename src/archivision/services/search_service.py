@@ -131,6 +131,9 @@ def _filters_sql(pq: ParsedQuery) -> tuple[str, list]:
     if "language" in f:
         clauses.append("m.language = ?")
         args.append(f["language"].lower())
+    if "collection_id" in f:
+        clauses.append("m.collection_id = ?")
+        args.append(int(f["collection_id"]))
     if "collection" in f:
         clauses.append("m.collection_id IN (SELECT id FROM collections WHERE name LIKE ?)")
         args.append(f"%{f['collection']}%")
@@ -151,10 +154,30 @@ class SearchService:
         self.s = session
         self.notes: list[str] = []      # messages à afficher (modèle indisponible, personnalité inconnue…)
 
-    def search(self, text: str, limit: int = 300) -> list[Hit]:
+    def facets(self) -> tuple[list[int], list[tuple[int, str]]]:
+        """Années de tournage et collections présentes parmi les vidéos visibles (menus de la barre de recherche)."""
+        require(self.s, "search.use")
+        acl, acl_args = visible_media_sql(self.con, self.s, "m")
+        years = [int(r[0]) for r in self.con.execute(
+            f"""SELECT DISTINCT substr(m.shot_date, 1, 4) AS y FROM media m
+                WHERE {acl} AND m.shot_date GLOB '[0-9][0-9][0-9][0-9]*' ORDER BY y DESC""", acl_args)]
+        colls = [(r[0], r[1]) for r in self.con.execute(
+            f"""SELECT DISTINCT c.id, c.name FROM collections c JOIN media m ON m.collection_id = c.id
+                WHERE {acl} ORDER BY c.name COLLATE NOCASE""", acl_args)]
+        return years, colls
+
+    def search(self, text: str, limit: int = 300, year: int | None = None,
+               collection_id: int | None = None) -> list[Hit]:
+        """year / collection_id : choix des menus déroulants de la barre de recherche (prioritaires sur
+        date: et collection: tapés dans la requête)."""
         require(self.s, "search.use")
         self.notes: list[str] = []
         pq = parse_query(text)
+        if year:
+            pq.filters["date"] = str(int(year))
+        if collection_id is not None:
+            pq.filters.pop("collection", None)
+            pq.filters["collection_id"] = str(int(collection_id))
         acl, acl_args = visible_media_sql(self.con, self.s, "m")
         fsql, fargs = _filters_sql(pq)
         thumb = "(SELECT path FROM thumbnails t WHERE t.media_id=m.id ORDER BY ABS(t.ts_ms - {ts}) LIMIT 1)"
