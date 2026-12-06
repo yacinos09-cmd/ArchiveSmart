@@ -53,6 +53,25 @@ def thumb(path: str | None, width: int = 160) -> QPixmap | None:
     return pm
 
 
+REVEAL_LABEL = "Afficher dans le Finder" if sys.platform == "darwin" else "Ouvrir le dossier du fichier"
+
+
+def reveal_command(path: Path) -> list[str] | str:
+    """Commande qui ouvre le dossier du fichier en le sélectionnant (Explorateur Windows, Finder)."""
+    if sys.platform == "win32":
+        # explorer attend « /select,"chemin" » en une seule chaîne (chemins avec espaces ou accents)
+        return f'explorer /select,"{Path(path)}"'
+    if sys.platform == "darwin":
+        return ["open", "-R", str(path)]
+    return ["xdg-open", str(Path(path).parent)]
+
+
+def reveal_in_folder(path: Path) -> None:
+    import subprocess
+
+    subprocess.Popen(reveal_command(path), close_fds=True)
+
+
 def show_error(parent, exc: BaseException | str, title: str = "ArchiVision") -> None:
     if isinstance(exc, (AuthError, PermissionDenied, ValueError, FileNotFoundError)):
         QMessageBox.warning(parent, title, str(exc))

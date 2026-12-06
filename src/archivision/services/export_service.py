@@ -56,6 +56,15 @@ class ExportService:
             audit(self.con, self.s, "export.original", str(media_id), str(dst))
         return dst
 
+    def reveal(self, media_id: int) -> Path:
+        """Chemin du fichier original pour l'afficher dans son dossier (Explorateur / Finder).
+        Même droit que la copie de l'original : l'accès au dossier permet de copier le fichier."""
+        require(self.s, "export.original")
+        src = self._src(media_id)
+        with Tx(self.con):
+            audit(self.con, self.s, "media.revealed", str(media_id), str(src))
+        return src
+
     def subtitles(self, media_id: int, dst: Path) -> Path:
         require(self.s, "export.report")
         require_media_visible(self.con, self.s, media_id)
