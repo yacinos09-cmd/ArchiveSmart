@@ -5,11 +5,11 @@ from pathlib import Path
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-                               QPushButton, QTableView, QVBoxLayout, QWidget)
+                               QMenu, QPushButton, QTableView, QVBoxLayout, QWidget)
 
 from ..services.export_service import ExportService
 from ..services.search_service import SearchService
-from .common import SEARCH_SHORTCUT, HtmlDelegate, fmt_ms, show_error, thumb
+from .common import REVEAL_LABEL, SEARCH_SHORTCUT, HtmlDelegate, fmt_ms, reveal_in_folder, show_error, thumb
 from .context import AppContext
 
 HELP = ("Astuces : <b>\"phrase exacte\"</b> · <b>-mot</b> pour exclure · <b>dit:</b> parole seule · "
@@ -69,6 +69,7 @@ class SearchView(QWidget):
         super().__init__()
         self.ctx = ctx
         self.query = ""
+        self.filters: dict = {}
         lay = QVBoxLayout(self)
         tips = QLabel(HELP)
         tips.setObjectName("muted")
@@ -81,7 +82,15 @@ class SearchView(QWidget):
         self.export_btn.clicked.connect(self._export)
         self.export_btn.setVisible(ctx.session.can("export.report"))
         self.export_btn.setEnabled(False)
+        self.can_reveal = ctx.session.can("export.original")
+        self.reveal_btn = QPushButton(REVEAL_LABEL)
+        self.reveal_btn.setToolTip("Ouvre sur le disque le dossier de la vidéo du résultat sélectionné, avec le "
+                                   "fichier mis en évidence (aussi par clic droit sur un résultat)")
+        self.reveal_btn.clicked.connect(lambda: self._reveal())
+        self.reveal_btn.setVisible(self.can_reveal)
+        self.reveal_btn.setEnabled(False)
         bar.addWidget(self.summary, 1)
+        bar.addWidget(self.reveal_btn)
         bar.addWidget(self.export_btn)
         lay.addLayout(bar)
         self.model = HitModel()
@@ -100,16 +109,20 @@ class SearchView(QWidget):
         self.table.setColumnWidth(2, 120)
         self.table.doubleClicked.connect(self._open)
         self.table.activated.connect(self._open)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._menu)
         lay.addWidget(self.table)
 
-    def run(self, text: str):
+    def run(self, text: str, year: int | None = None, collection_id: int | None = None,
+            collection_name: str | None = None):
         self.query = text.strip()
+        self.filters = {"year": year, "collection_id": collection_id}
         if not self.query:
             return
         svc = SearchService(self.ctx.con, self.ctx.session)
         QApplication.setOverrideCursor(Qt.WaitCursor)        # 1re recherche visuelle : chargement du modèle
         try:
-            hits = svc.search(self.query)
+            hits = svc.search(self.query, year=year, collection_id=collection_id)
         except Exception as exc:
             QApplication.restoreOverrideCursor()
             show_error(self, exc)
@@ -121,10 +134,14 @@ class SearchView(QWidget):
         n_image = sum(1 for h in hits if "image" in h.kind or h.kind == "personne")
         n_screen = sum(1 for h in hits if "texte" in h.kind)
         notes = ("\n" + " ".join(svc.notes)) if svc.notes else ""
-        self.summary.setText(f"{len(hits)} résultat(s) dans {n_videos} vidéo(s) — {n_speech} passage(s) parlé(s), "
+        scope = " · ".join(x for x in (str(year) if year else "", collection_name or "") if x)
+        scope = f" [{scope}]" if scope else ""
+        self.summary.setText(f"{len(hits)} résultat(s){scope} dans {n_videos} vidéo(s) — "
+                             f"{n_speech} passage(s) parlé(s), "
                              f"{n_screen} texte(s) à l'écran, {n_image} moment(s) à l'image. "
                              f"Entrée ou double-clic : ouvrir au timecode.{notes}")
         self.export_btn.setEnabled(bool(hits))
+        self.reveal_btn.setEnabled(bool(hits))
         if hits:
             self.table.selectRow(0)
             self.table.setFocus()
@@ -135,6 +152,31 @@ class SearchView(QWidget):
             return
         h = self.model.hits[index.row()]
         self.open_media.emit(h.media_id, max(0, h.start_ms - 1000), self.query)
+
+    def _menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        self.table.selectRow(index.row())
+        menu = QMenu(self)
+        if self.ctx.session.can("media.play"):
+            menu.addAction("Ouvrir dans le lecteur au timecode", lambda: self._open(index))
+        if self.can_reveal:
+            menu.addAction(REVEAL_LABEL, lambda: self._reveal(index))
+        if not menu.isEmpty():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _reveal(self, index=None):
+        """Ouvre sur le disque le dossier de la vidéo du résultat, avec le fichier sélectionné."""
+        index = index if index is not None else self.table.currentIndex()
+        if not index.isValid():
+            return
+        h = self.model.hits[index.row()]
+        try:
+            path = ExportService(self.ctx.con, self.ctx.session).reveal(h.media_id)
+            reveal_in_folder(path)
+        except Exception as exc:
+            show_error(self, exc)
 
     def _export(self):
         dst, _ = QFileDialog.getSaveFileName(self, "Exporter les résultats", "resultats.csv", "CSV (*.csv)")
