@@ -18,6 +18,13 @@ from .auth_service import Session, audit
 from .authorization import PermissionDenied, can_write_media, require, require_media_visible, visible_media_sql
 
 META_FIELDS = ("title", "shot_date", "location", "project", "notes", "collection_id", "sensitive", "language")
+NO_COLLECTION = 0          # filtre « Sans collection » (les identifiants de collection commencent à 1)
+UNKNOWN = -1               # filtre « Date inconnue » (année) ou « Mois inconnu » (mois)
+MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+          "novembre", "décembre")
+_YEAR_SQL = "(CASE WHEN m.shot_date GLOB '[0-9][0-9][0-9][0-9]*' THEN CAST(substr(m.shot_date, 1, 4) AS INTEGER) END)"
+_MONTH_SQL = ("(CASE WHEN m.shot_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]*' AND CAST(substr(m.shot_date, 6, 2) "
+              "AS INTEGER) BETWEEN 1 AND 12 THEN CAST(substr(m.shot_date, 6, 2) AS INTEGER) END)")
 
 
 # ---------- Volumes ----------
@@ -229,8 +236,42 @@ class LibraryService:
         return rep
 
     # ---------- Lecture ----------
+    def tree(self) -> list[dict]:
+        """Arborescence de la bibliothèque : collection → année de tournage → mois, avec le nombre de vidéos
+        visibles. [{id, name, n, years: [{year, n, months: [{month, n}]}]}] ; collection « Sans collection »
+        (id NO_COLLECTION) en dernier, année/mois None = inconnus."""
+        require(self.s, "library.view")
+        clause, params = visible_media_sql(self.con, self.s, "m")
+        rows = self.con.execute(
+            f"""SELECT m.collection_id AS cid, c.name AS cname, {_YEAR_SQL} AS y, {_MONTH_SQL} AS mo, COUNT(*) AS n
+                FROM media m LEFT JOIN collections c ON c.id = m.collection_id WHERE {clause}
+                GROUP BY cid, y, mo""", params).fetchall()
+        colls: dict[int, dict] = {}
+        for r in rows:
+            cid = r["cid"] if r["cid"] is not None else NO_COLLECTION
+            c = colls.setdefault(cid, {"id": cid, "name": r["cname"] or "Sans collection", "n": 0, "years": {}})
+            c["n"] += r["n"]
+            y = c["years"].setdefault(r["y"], {"year": r["y"], "n": 0, "months": {}})
+            y["n"] += r["n"]
+            mo = y["months"].setdefault(r["mo"], {"month": r["mo"], "n": 0})
+            mo["n"] += r["n"]
+        # collections encore vides : visibles si elles ne sont pas restreintes (ou pour un administrateur)
+        for r in self.con.execute("SELECT id, name, restricted FROM collections"):
+            if r["id"] not in colls and (not r["restricted"] or self.s.is_admin):
+                colls[r["id"]] = {"id": r["id"], "name": r["name"], "n": 0, "years": {}}
+        out = []
+        for c in sorted(colls.values(), key=lambda c: (c["id"] == NO_COLLECTION, c["name"].lower())):
+            years = sorted(c["years"].values(), key=lambda y: (y["year"] is None, -(y["year"] or 0)))
+            for y in years:
+                y["months"] = sorted(y["months"].values(), key=lambda m: (m["month"] is None, m["month"] or 0))
+            c["years"] = years
+            out.append(c)
+        return out
+
     def list_media(self, text: str = "", collection_id: int | None = None, status: str | None = None,
-                   limit: int = 5000) -> list[sqlite3.Row]:
+                   limit: int = 5000, year: int | None = None, month: int | None = None) -> list[sqlite3.Row]:
+        """collection_id : None = toutes, NO_COLLECTION = sans collection ; year / month : None = tous,
+        UNKNOWN = date (ou mois) inconnue."""
         require(self.s, "library.view")
         clause, params = visible_media_sql(self.con, self.s, "m")
         sql = f"""SELECT m.*, c.name AS collection_name,
@@ -241,13 +282,25 @@ class LibraryService:
             sql += """ AND (m.title LIKE ? OR m.file_name LIKE ? OR IFNULL(m.project,'') LIKE ?
                        OR IFNULL(m.location,'') LIKE ? OR IFNULL(m.notes,'') LIKE ?)"""
             args += [f"%{text}%"] * 5
-        if collection_id is not None:
+        if collection_id == NO_COLLECTION:
+            sql += " AND m.collection_id IS NULL"
+        elif collection_id is not None:
             sql += " AND m.collection_id=?"
             args.append(collection_id)
+        if year == UNKNOWN:
+            sql += f" AND {_YEAR_SQL} IS NULL"
+        elif year is not None:
+            sql += f" AND {_YEAR_SQL}=?"
+            args.append(int(year))
+        if month == UNKNOWN:
+            sql += f" AND {_MONTH_SQL} IS NULL"
+        elif month is not None:
+            sql += f" AND {_MONTH_SQL}=?"
+            args.append(int(month))
         if status:
             sql += " AND m.status=?"
             args.append(status)
-        sql += " ORDER BY m.added_at DESC, m.id DESC LIMIT ?"
+        sql += " ORDER BY m.shot_date IS NULL, m.shot_date DESC, m.added_at DESC, m.id DESC LIMIT ?"
         args.append(limit)
         return self.con.execute(sql, args).fetchall()
 
