@@ -71,6 +71,11 @@ def volume_of(path: Path) -> tuple[str, str, Path]:
     while not os.path.ismount(mount) and mount != mount.parent:
         mount = mount.parent
     if sys.platform == "darwin":
+        from ..infra.network import mac_smb_mounts
+
+        share = mac_smb_mounts().get(str(mount))
+        if share:                              # partage SMB : identifié par « serveur/partage », où qu'il soit monté
+            return f"SMB:{share}", share.split("/", 1)[1], mount
         try:
             dev = os.stat(mount).st_dev
         except OSError:
@@ -106,25 +111,56 @@ def fingerprint(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def resolve_media_path(con: sqlite3.Connection, media_id: int) -> Path | None:
-    """Chemin absolu actuel d'une vidéo ; retrouve un disque externe remonté sous une autre lettre."""
-    row = con.execute(
-        """SELECT m.rel_path, v.id AS vid, v.serial, v.last_root FROM media m
-           JOIN volumes v ON v.id=m.volume_id WHERE m.id=?""", (media_id,)).fetchone()
+def resolve_volume_path(con: sqlite3.Connection, volume_id: int, rel_path: str,
+                        reconnect: bool = False) -> Path | None:
+    """Chemin absolu actuel de `rel_path` sur un volume : retrouve un disque externe remonté sous une autre
+    lettre ou un autre nom ; avec `reconnect`, reconnecte un partage réseau déconnecté (identifiants mémorisés)."""
+    row = con.execute("SELECT id, serial, last_root FROM volumes WHERE id=?", (volume_id,)).fetchone()
     if row is None:
         return None
-    candidate = Path(row["last_root"]) / row["rel_path"]
+    candidate = Path(row["last_root"]) / rel_path
     if candidate.exists():
         return candidate
+
+    def found(mount: Path) -> Path | None:
+        p = mount / rel_path
+        if p.exists():
+            con.execute("UPDATE volumes SET last_root=?, last_seen=datetime('now') WHERE id=?",
+                        (str(mount), row["id"]))
+            return p
+        return None
+
     for root in _available_roots():
         serial, _label, mount = volume_of(root)
-        if serial == row["serial"]:
-            p = mount / row["rel_path"]
-            if p.exists():
-                con.execute("UPDATE volumes SET last_root=?, last_seen=datetime('now') WHERE id=?",
-                            (str(mount), row["vid"]))
-                return p
+        if serial == row["serial"] and (p := found(mount)):
+            return p
+    if reconnect and row["serial"].startswith(("UNC:", "SMB:")):
+        from ..infra.network import reconnect as net_reconnect
+
+        mount = net_reconnect(row["serial"])
+        if mount is not None:
+            return found(mount)
     return None
+
+
+def resolve_media_path(con: sqlite3.Connection, media_id: int, reconnect: bool = False) -> Path | None:
+    """Chemin absolu actuel d'une vidéo ; retrouve un disque externe remonté sous une autre lettre."""
+    row = con.execute("SELECT volume_id, rel_path FROM media WHERE id=?", (media_id,)).fetchone()
+    if row is None:
+        return None
+    return resolve_volume_path(con, row["volume_id"], row["rel_path"], reconnect)
+
+
+def volume_id_for(con: sqlite3.Connection, path: Path) -> tuple[int, str]:
+    """(id du volume en base, chemin relatif) d'un fichier ou dossier ; enregistre le volume s'il est nouveau."""
+    serial, label, mount = volume_of(path)
+    with Tx(con):
+        con.execute("""INSERT INTO volumes(serial, label, last_root, last_seen) VALUES (?,?,?,datetime('now'))
+                       ON CONFLICT(serial) DO UPDATE SET last_root=excluded.last_root, last_seen=excluded.last_seen""",
+                    (serial, label, str(mount)))
+    vid = con.execute("SELECT id FROM volumes WHERE serial=?", (serial,)).fetchone()[0]
+    rel = Path(path).resolve().relative_to(mount)
+    return vid, ("" if str(rel) == "." else str(rel))
 
 
 @dataclass
@@ -157,29 +193,21 @@ class LibraryService:
         require(self.s, "library.import")
         rep = ImportReport(messages=[])
         meta = {k: v for k, v in (meta or {}).items() if k in META_FIELDS and v not in (None, "")}
-        volumes_cache: dict[str, int] = {}
         for i, f in enumerate(files):
             if progress:
                 progress(i, len(files), f.name)
             try:
-                serial, label, mount = volume_of(f)
-                if serial not in volumes_cache:
-                    with Tx(self.con):
-                        self.con.execute(
-                            """INSERT INTO volumes(serial, label, last_root, last_seen)
-                               VALUES (?,?,?,datetime('now'))
-                               ON CONFLICT(serial) DO UPDATE SET last_root=excluded.last_root,
-                               last_seen=excluded.last_seen""", (serial, label, str(mount)))
-                    volumes_cache[serial] = self.con.execute(
-                        "SELECT id FROM volumes WHERE serial=?", (serial,)).fetchone()[0]
-                vid = volumes_cache[serial]
-                rel = str(f.resolve().relative_to(mount))
+                vid, rel = volume_id_for(self.con, f)
                 fp = fingerprint(f)
                 if self.con.execute("SELECT 1 FROM media WHERE fingerprint=? OR (volume_id=? AND rel_path=?)",
                                     (fp, vid, rel)).fetchone():
                     rep.duplicates += 1
+                    with Tx(self.con):          # copie d'une vidéo déjà connue : ne plus la signaler comme nouvelle
+                        self.con.execute("INSERT OR IGNORE INTO folder_skipped(volume_id, rel_path, reason) "
+                                         "VALUES (?,?,'duplicate')", (vid, rel))
                     continue
                 with Tx(self.con):
+                    self.con.execute("DELETE FROM folder_skipped WHERE volume_id=? AND rel_path=?", (vid, rel))
                     cols = ["volume_id", "rel_path", "file_name", "size_bytes", "fingerprint", "collection_id",
                             "added_by", "title", "analyze_scenes", "analyze_faces", "analyze_ocr",
                             "analyze_voices"] + \
@@ -232,7 +260,7 @@ class LibraryService:
     def media_path(self, media_id: int) -> Path | None:
         require(self.s, "media.play")
         require_media_visible(self.con, self.s, media_id)
-        return resolve_media_path(self.con, media_id)
+        return resolve_media_path(self.con, media_id, reconnect=True)
 
     def segments(self, media_id: int) -> list[sqlite3.Row]:
         require_media_visible(self.con, self.s, media_id)
@@ -293,6 +321,9 @@ class LibraryService:
         with Tx(self.con):
             for mid in media_ids:
                 thumbs = [r[0] for r in self.con.execute("SELECT path FROM thumbnails WHERE media_id=?", (mid,))]
+                # retirée volontairement : ne pas la reproposer comme « nouvelle vidéo » d'un dossier suivi
+                self.con.execute("INSERT OR IGNORE INTO folder_skipped(volume_id, rel_path, reason) "
+                                 "SELECT volume_id, rel_path, 'removed' FROM media WHERE id=?", (mid,))
                 self.con.execute("DELETE FROM media WHERE id=?", (mid,))
                 for t in thumbs:
                     try:
