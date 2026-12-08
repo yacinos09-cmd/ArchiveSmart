@@ -11,12 +11,18 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
 
 from ..config import Settings
 from ..indexing import jobs as jobq
-from ..services.library_service import LibraryService
+from ..services.library_service import MONTHS, NO_COLLECTION, UNKNOWN, LibraryService
 from .common import STATUS_LABELS, Worker, fmt_ms, set_primary, show_error, thumb
 from .context import AppContext
 
 COLUMNS = [("", None), ("Titre", "title"), ("Durée", "duration_ms"), ("Date", "shot_date"),
            ("Projet", "project"), ("Lieu", "location"), ("Collection", "collection_name"), ("État", "status")]
+
+
+def _key(item: QTreeWidgetItem) -> tuple:
+    """(collection, année, mois) d'un nœud du classement (Qt peut rendre une liste au lieu d'un tuple)."""
+    data = item.data(0, Qt.UserRole)
+    return tuple(data) if data is not None else (None, None, None)
 
 
 class MediaModel(QAbstractTableModel):
@@ -518,26 +524,34 @@ class LibraryView(QWidget):
         self.import_btn.setVisible(ctx.session.can("library.import"))
         self.filter = QLineEdit()
         self.filter.setPlaceholderText("Filtrer par titre, fichier, projet, lieu, notes…")
-        self.filter.textChanged.connect(self.refresh)
-        self.collection = QComboBox()
-        self.collection.currentIndexChanged.connect(self.refresh)
+        self.filter.textChanged.connect(lambda *_: self._load_rows())
         self.status = QComboBox()
         self.status.addItem("Tous les états", None)
         for k, v in STATUS_LABELS.items():
             self.status.addItem(v, k)
-        self.status.currentIndexChanged.connect(self.refresh)
+        self.status.currentIndexChanged.connect(lambda *_: self._load_rows())
         self.count = QLabel("")
         self.count.setObjectName("muted")
         self.watch_btn = QPushButton("Dossiers suivis…")
         self.watch_btn.setToolTip("Dossiers revérifiés à chaque ouverture pour signaler les nouvelles vidéos")
         self.watch_btn.clicked.connect(lambda: WatchedFoldersDialog(self).exec())
         self.watch_btn.setVisible(ctx.session.can("library.import"))
-        for w in (self.import_btn, self.watch_btn, self.filter, self.collection, self.status, self.count):
+        for w in (self.import_btn, self.watch_btn, self.filter, self.status, self.count):
             bar.addWidget(w)
         bar.setStretch(2, 1)
         lay.addLayout(bar)
 
         split = QSplitter()
+        # Classement : collection -> année de tournage -> mois
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Classement", "Vidéos"])
+        self.tree.header().setStretchLastSection(False)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.tree.setToolTip("Collections, puis années et mois de tournage")
+        self.tree.currentItemChanged.connect(lambda *_: self._load_rows())
+        split.addWidget(self.tree)
+        self._node: tuple = (None, None, None)          # (collection, année, mois) sélectionnés
         self.model = MediaModel()
         self.table = QTableView()
         self.table.setModel(self.model)
@@ -556,7 +570,7 @@ class LibraryView(QWidget):
         self.inspector = Inspector(ctx)
         self.inspector.saved.connect(self.refresh)
         split.addWidget(self.inspector)
-        split.setSizes([900, 360])
+        split.setSizes([250, 820, 340])
         lay.addWidget(split, 1)
         self.reload_collections()
 
@@ -575,22 +589,86 @@ class LibraryView(QWidget):
                 self.table.addAction(a)
 
     def reload_collections(self):
-        cur = self.collection.currentData()
-        self.collection.blockSignals(True)
-        self.collection.clear()
-        self.collection.addItem("Toutes les collections", None)
-        for c in LibraryService(self.ctx.con, self.ctx.session).collections():
-            self.collection.addItem(c["name"], c["id"])
-        self.collection.setCurrentIndex(max(0, self.collection.findData(cur)))
-        self.collection.blockSignals(False)
+        self.refresh()
+
+    # ---------- Classement collection / année / mois ----------
+    def _fill_tree(self):
+        """Reconstruit l'arbre en gardant la sélection et les branches ouvertes."""
+        expanded = set()
+        it = self.tree.invisibleRootItem()
+        stack = [it.child(i) for i in range(it.childCount())]
+        while stack:
+            node = stack.pop()
+            if node.isExpanded():
+                expanded.add(_key(node))
+            stack += [node.child(i) for i in range(node.childCount())]
+        current = self._node
+        tree = LibraryService(self.ctx.con, self.ctx.session).tree()
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        total = sum(c["n"] for c in tree)
+        root = QTreeWidgetItem(["Toutes les vidéos", str(total)])
+        root.setData(0, Qt.UserRole, (None, None, None))
+        self.tree.addTopLevelItem(root)
+        select = root
+        for c in tree:
+            ci = QTreeWidgetItem([c["name"], str(c["n"])])
+            ci.setData(0, Qt.UserRole, (c["id"], None, None))
+            ci.setToolTip(0, "Vidéos sans collection" if c["id"] == NO_COLLECTION else f"Collection « {c['name']} »")
+            self.tree.addTopLevelItem(ci)
+            for y in c["years"]:
+                ykey = y["year"] if y["year"] is not None else UNKNOWN
+                yi = QTreeWidgetItem([str(y["year"]) if y["year"] is not None else "Date inconnue", str(y["n"])])
+                yi.setData(0, Qt.UserRole, (c["id"], ykey, None))
+                ci.addChild(yi)
+                if y["year"] is None:
+                    continue
+                for m in y["months"]:
+                    mkey = m["month"] if m["month"] is not None else UNKNOWN
+                    label = MONTHS[m["month"] - 1].capitalize() if m["month"] else "Mois inconnu"
+                    mi = QTreeWidgetItem([label, str(m["n"])])
+                    mi.setData(0, Qt.UserRole, (c["id"], ykey, mkey))
+                    yi.addChild(mi)
+        stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            node = stack.pop()
+            key = _key(node)
+            if key in expanded:
+                node.setExpanded(True)
+            if key == current:
+                select = node
+            stack += [node.child(i) for i in range(node.childCount())]
+        self.tree.setCurrentItem(select)
+        p = select.parent()
+        while p is not None:                       # la sélection reste visible
+            p.setExpanded(True)
+            p = p.parent()
+        self.tree.blockSignals(False)
+        self._node = _key(select)
+
+    def select_node(self, collection_id=None, year=None, month=None):
+        """Sélectionne un nœud du classement (utilisé par les tests et la navigation)."""
+        self._node = (collection_id, year, month)
         self.refresh()
 
     def refresh(self):
+        self._fill_tree()
+        self._load_rows()
+
+    def _load_rows(self):
+        item = self.tree.currentItem()
+        self._node = _key(item) if item is not None else (None, None, None)
+        coll, year, month = self._node
         selected = self._selected_ids()
         rows = LibraryService(self.ctx.con, self.ctx.session).list_media(
-            self.filter.text().strip(), self.collection.currentData(), self.status.currentData())
+            self.filter.text().strip(), coll, self.status.currentData(), year=year, month=month)
         self.model.set_rows(rows)
-        self.count.setText(f"{len(rows)} vidéo(s)")
+        parts, p = [], item if coll is not None else None
+        while p is not None:                       # chemin affiché : « JT › 2016 › Mars »
+            parts.insert(0, p.text(0))
+            p = p.parent()
+        where = " › ".join(parts)
+        self.count.setText(f"{len(rows)} vidéo(s)" + (f" — {where}" if where else ""))
         for i, r in enumerate(rows):
             if r["id"] in selected:
                 self.table.selectRow(i)
