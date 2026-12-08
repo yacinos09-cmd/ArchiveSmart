@@ -208,6 +208,8 @@ class AdminService:
         with Tx(self.con):
             n = self.con.execute("UPDATE media SET collection_id=? WHERE collection_id=?",
                                  (move_to, collection_id)).rowcount
+            self.con.execute("UPDATE watched_folders SET collection_id=? WHERE collection_id=?",
+                             (move_to, collection_id))
             self.con.execute("DELETE FROM collections WHERE id=?", (collection_id,))
             dest = self.con.execute("SELECT name FROM collections WHERE id=?", (move_to,)).fetchone() if move_to \
                 else None

@@ -13,7 +13,10 @@ from archivision.services import library_service as lib
 def fake_mac(monkeypatch):
     if sys.platform == "win32":
         pytest.skip("simulation macOS impossible sous Windows (chemins POSIX)")
+    from archivision.infra import network
+
     monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(network, "mac_smb_mounts", lambda max_age=5.0: {})     # aucun partage SMB monté
     lib._mac_volume.cache_clear()
     yield
     lib._mac_volume.cache_clear()
@@ -68,3 +71,17 @@ def test_real_mac_volume_of_temp_file(tmp_path):
     # disque interne : « / » ou le volume de données APFS (firmlinks /Users, /private/var), identifié par UUID
     assert serial.startswith(("UUID:", "MAC:ROOT")), (serial, label, mount)
     assert f.resolve().is_relative_to(mount)
+
+
+def test_smb_share_identified_by_server_and_share(fake_mac, monkeypatch, tmp_path):
+    """Partage réseau monté par macOS : identifié par « serveur/partage », même remonté sous un autre nom
+    (/Volumes/Archives-1), pour retrouver les vidéos après une reconnexion."""
+    from archivision.infra import network
+
+    share = tmp_path.resolve()
+    monkeypatch.setattr(network, "mac_smb_mounts", lambda max_age=5.0: {str(share): "192.168.1.20/archives"})
+    monkeypatch.setattr(lib.os.path, "ismount", lambda p: str(p) in (str(share), "/"))
+    video = share / "JT" / "sujet.mp4"
+    video.parent.mkdir()
+    video.write_bytes(b"x")
+    assert lib.volume_of(video) == ("SMB:192.168.1.20/archives", "archives", share)

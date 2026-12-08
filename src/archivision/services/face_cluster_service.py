@@ -13,7 +13,7 @@ from ..ai.vision import l2norm
 from ..config import Settings, data_root
 from ..infra.db import Tx
 from .auth_service import AuthError, Session, audit
-from .authorization import require
+from .authorization import require, visible_media_sql
 from .visual_search import _matrix, _visible
 
 
@@ -124,6 +124,23 @@ class FaceClusterService:
         return self.con.execute(
             """SELECT f.id, f.media_id, f.ts_ms, cm.sim FROM face_cluster_members cm JOIN faces f ON f.id = cm.face_id
                WHERE cm.cluster_id=? ORDER BY f.media_id, f.ts_ms""", (cluster_id,)).fetchall()
+
+    def videos(self, cluster_id: int) -> list[sqlite3.Row]:
+        """Vidéos où apparaît ce visage (celles que l'utilisateur peut voir) : nombre d'images, première et
+        dernière apparition, ressemblance moyenne au groupe. Les plus nombreuses apparitions d'abord."""
+        require(self.s, "faces.search")
+        acl, args = visible_media_sql(self.con, self.s, "m")
+        return self.con.execute(
+            f"""SELECT m.id AS media_id, COALESCE(m.title, m.file_name) AS title, m.file_name, m.shot_date,
+                       c.name AS collection_name, COUNT(*) AS n_faces, MIN(f.ts_ms) AS first_ts,
+                       MAX(f.ts_ms) AS last_ts, AVG(cm.sim) AS sim,
+                       (SELECT f2.id FROM face_cluster_members cm2 JOIN faces f2 ON f2.id = cm2.face_id
+                        WHERE cm2.cluster_id = cm.cluster_id AND f2.media_id = m.id
+                        ORDER BY cm2.sim DESC LIMIT 1) AS best_face
+                FROM face_cluster_members cm JOIN faces f ON f.id = cm.face_id JOIN media m ON m.id = f.media_id
+                LEFT JOIN collections c ON c.id = m.collection_id
+                WHERE cm.cluster_id = ? AND {acl}
+                GROUP BY m.id ORDER BY n_faces DESC, m.shot_date, m.id""", (cluster_id, *args)).fetchall()
 
     def name_cluster(self, cluster_id: int, person_id: int | None = None, new_name: str = "",
                      n_photos: int = 3) -> int:
