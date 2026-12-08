@@ -18,6 +18,13 @@ from .auth_service import Session, audit
 from .authorization import PermissionDenied, can_write_media, require, require_media_visible, visible_media_sql
 
 META_FIELDS = ("title", "shot_date", "location", "project", "notes", "collection_id", "sensitive", "language")
+NO_COLLECTION = 0          # filtre « Sans collection » (les identifiants de collection commencent à 1)
+UNKNOWN = -1               # filtre « Date inconnue » (année) ou « Mois inconnu » (mois)
+MONTHS = ("janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+          "novembre", "décembre")
+_YEAR_SQL = "(CASE WHEN m.shot_date GLOB '[0-9][0-9][0-9][0-9]*' THEN CAST(substr(m.shot_date, 1, 4) AS INTEGER) END)"
+_MONTH_SQL = ("(CASE WHEN m.shot_date GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]*' AND CAST(substr(m.shot_date, 6, 2) "
+              "AS INTEGER) BETWEEN 1 AND 12 THEN CAST(substr(m.shot_date, 6, 2) AS INTEGER) END)")
 
 
 # ---------- Volumes ----------
@@ -71,6 +78,11 @@ def volume_of(path: Path) -> tuple[str, str, Path]:
     while not os.path.ismount(mount) and mount != mount.parent:
         mount = mount.parent
     if sys.platform == "darwin":
+        from ..infra.network import mac_smb_mounts
+
+        share = mac_smb_mounts().get(str(mount))
+        if share:                              # partage SMB : identifié par « serveur/partage », où qu'il soit monté
+            return f"SMB:{share}", share.split("/", 1)[1], mount
         try:
             dev = os.stat(mount).st_dev
         except OSError:
@@ -106,25 +118,56 @@ def fingerprint(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def resolve_media_path(con: sqlite3.Connection, media_id: int) -> Path | None:
-    """Chemin absolu actuel d'une vidéo ; retrouve un disque externe remonté sous une autre lettre."""
-    row = con.execute(
-        """SELECT m.rel_path, v.id AS vid, v.serial, v.last_root FROM media m
-           JOIN volumes v ON v.id=m.volume_id WHERE m.id=?""", (media_id,)).fetchone()
+def resolve_volume_path(con: sqlite3.Connection, volume_id: int, rel_path: str,
+                        reconnect: bool = False) -> Path | None:
+    """Chemin absolu actuel de `rel_path` sur un volume : retrouve un disque externe remonté sous une autre
+    lettre ou un autre nom ; avec `reconnect`, reconnecte un partage réseau déconnecté (identifiants mémorisés)."""
+    row = con.execute("SELECT id, serial, last_root FROM volumes WHERE id=?", (volume_id,)).fetchone()
     if row is None:
         return None
-    candidate = Path(row["last_root"]) / row["rel_path"]
+    candidate = Path(row["last_root"]) / rel_path
     if candidate.exists():
         return candidate
+
+    def found(mount: Path) -> Path | None:
+        p = mount / rel_path
+        if p.exists():
+            con.execute("UPDATE volumes SET last_root=?, last_seen=datetime('now') WHERE id=?",
+                        (str(mount), row["id"]))
+            return p
+        return None
+
     for root in _available_roots():
         serial, _label, mount = volume_of(root)
-        if serial == row["serial"]:
-            p = mount / row["rel_path"]
-            if p.exists():
-                con.execute("UPDATE volumes SET last_root=?, last_seen=datetime('now') WHERE id=?",
-                            (str(mount), row["vid"]))
-                return p
+        if serial == row["serial"] and (p := found(mount)):
+            return p
+    if reconnect and row["serial"].startswith(("UNC:", "SMB:")):
+        from ..infra.network import reconnect as net_reconnect
+
+        mount = net_reconnect(row["serial"])
+        if mount is not None:
+            return found(mount)
     return None
+
+
+def resolve_media_path(con: sqlite3.Connection, media_id: int, reconnect: bool = False) -> Path | None:
+    """Chemin absolu actuel d'une vidéo ; retrouve un disque externe remonté sous une autre lettre."""
+    row = con.execute("SELECT volume_id, rel_path FROM media WHERE id=?", (media_id,)).fetchone()
+    if row is None:
+        return None
+    return resolve_volume_path(con, row["volume_id"], row["rel_path"], reconnect)
+
+
+def volume_id_for(con: sqlite3.Connection, path: Path) -> tuple[int, str]:
+    """(id du volume en base, chemin relatif) d'un fichier ou dossier ; enregistre le volume s'il est nouveau."""
+    serial, label, mount = volume_of(path)
+    with Tx(con):
+        con.execute("""INSERT INTO volumes(serial, label, last_root, last_seen) VALUES (?,?,?,datetime('now'))
+                       ON CONFLICT(serial) DO UPDATE SET last_root=excluded.last_root, last_seen=excluded.last_seen""",
+                    (serial, label, str(mount)))
+    vid = con.execute("SELECT id FROM volumes WHERE serial=?", (serial,)).fetchone()[0]
+    rel = Path(path).resolve().relative_to(mount)
+    return vid, ("" if str(rel) == "." else str(rel))
 
 
 @dataclass
@@ -157,29 +200,21 @@ class LibraryService:
         require(self.s, "library.import")
         rep = ImportReport(messages=[])
         meta = {k: v for k, v in (meta or {}).items() if k in META_FIELDS and v not in (None, "")}
-        volumes_cache: dict[str, int] = {}
         for i, f in enumerate(files):
             if progress:
                 progress(i, len(files), f.name)
             try:
-                serial, label, mount = volume_of(f)
-                if serial not in volumes_cache:
-                    with Tx(self.con):
-                        self.con.execute(
-                            """INSERT INTO volumes(serial, label, last_root, last_seen)
-                               VALUES (?,?,?,datetime('now'))
-                               ON CONFLICT(serial) DO UPDATE SET last_root=excluded.last_root,
-                               last_seen=excluded.last_seen""", (serial, label, str(mount)))
-                    volumes_cache[serial] = self.con.execute(
-                        "SELECT id FROM volumes WHERE serial=?", (serial,)).fetchone()[0]
-                vid = volumes_cache[serial]
-                rel = str(f.resolve().relative_to(mount))
+                vid, rel = volume_id_for(self.con, f)
                 fp = fingerprint(f)
                 if self.con.execute("SELECT 1 FROM media WHERE fingerprint=? OR (volume_id=? AND rel_path=?)",
                                     (fp, vid, rel)).fetchone():
                     rep.duplicates += 1
+                    with Tx(self.con):          # copie d'une vidéo déjà connue : ne plus la signaler comme nouvelle
+                        self.con.execute("INSERT OR IGNORE INTO folder_skipped(volume_id, rel_path, reason) "
+                                         "VALUES (?,?,'duplicate')", (vid, rel))
                     continue
                 with Tx(self.con):
+                    self.con.execute("DELETE FROM folder_skipped WHERE volume_id=? AND rel_path=?", (vid, rel))
                     cols = ["volume_id", "rel_path", "file_name", "size_bytes", "fingerprint", "collection_id",
                             "added_by", "title", "analyze_scenes", "analyze_faces", "analyze_ocr",
                             "analyze_voices"] + \
@@ -201,8 +236,42 @@ class LibraryService:
         return rep
 
     # ---------- Lecture ----------
+    def tree(self) -> list[dict]:
+        """Arborescence de la bibliothèque : collection → année de tournage → mois, avec le nombre de vidéos
+        visibles. [{id, name, n, years: [{year, n, months: [{month, n}]}]}] ; collection « Sans collection »
+        (id NO_COLLECTION) en dernier, année/mois None = inconnus."""
+        require(self.s, "library.view")
+        clause, params = visible_media_sql(self.con, self.s, "m")
+        rows = self.con.execute(
+            f"""SELECT m.collection_id AS cid, c.name AS cname, {_YEAR_SQL} AS y, {_MONTH_SQL} AS mo, COUNT(*) AS n
+                FROM media m LEFT JOIN collections c ON c.id = m.collection_id WHERE {clause}
+                GROUP BY cid, y, mo""", params).fetchall()
+        colls: dict[int, dict] = {}
+        for r in rows:
+            cid = r["cid"] if r["cid"] is not None else NO_COLLECTION
+            c = colls.setdefault(cid, {"id": cid, "name": r["cname"] or "Sans collection", "n": 0, "years": {}})
+            c["n"] += r["n"]
+            y = c["years"].setdefault(r["y"], {"year": r["y"], "n": 0, "months": {}})
+            y["n"] += r["n"]
+            mo = y["months"].setdefault(r["mo"], {"month": r["mo"], "n": 0})
+            mo["n"] += r["n"]
+        # collections encore vides : visibles si elles ne sont pas restreintes (ou pour un administrateur)
+        for r in self.con.execute("SELECT id, name, restricted FROM collections"):
+            if r["id"] not in colls and (not r["restricted"] or self.s.is_admin):
+                colls[r["id"]] = {"id": r["id"], "name": r["name"], "n": 0, "years": {}}
+        out = []
+        for c in sorted(colls.values(), key=lambda c: (c["id"] == NO_COLLECTION, c["name"].lower())):
+            years = sorted(c["years"].values(), key=lambda y: (y["year"] is None, -(y["year"] or 0)))
+            for y in years:
+                y["months"] = sorted(y["months"].values(), key=lambda m: (m["month"] is None, m["month"] or 0))
+            c["years"] = years
+            out.append(c)
+        return out
+
     def list_media(self, text: str = "", collection_id: int | None = None, status: str | None = None,
-                   limit: int = 5000) -> list[sqlite3.Row]:
+                   limit: int = 5000, year: int | None = None, month: int | None = None) -> list[sqlite3.Row]:
+        """collection_id : None = toutes, NO_COLLECTION = sans collection ; year / month : None = tous,
+        UNKNOWN = date (ou mois) inconnue."""
         require(self.s, "library.view")
         clause, params = visible_media_sql(self.con, self.s, "m")
         sql = f"""SELECT m.*, c.name AS collection_name,
@@ -213,13 +282,25 @@ class LibraryService:
             sql += """ AND (m.title LIKE ? OR m.file_name LIKE ? OR IFNULL(m.project,'') LIKE ?
                        OR IFNULL(m.location,'') LIKE ? OR IFNULL(m.notes,'') LIKE ?)"""
             args += [f"%{text}%"] * 5
-        if collection_id is not None:
+        if collection_id == NO_COLLECTION:
+            sql += " AND m.collection_id IS NULL"
+        elif collection_id is not None:
             sql += " AND m.collection_id=?"
             args.append(collection_id)
+        if year == UNKNOWN:
+            sql += f" AND {_YEAR_SQL} IS NULL"
+        elif year is not None:
+            sql += f" AND {_YEAR_SQL}=?"
+            args.append(int(year))
+        if month == UNKNOWN:
+            sql += f" AND {_MONTH_SQL} IS NULL"
+        elif month is not None:
+            sql += f" AND {_MONTH_SQL}=?"
+            args.append(int(month))
         if status:
             sql += " AND m.status=?"
             args.append(status)
-        sql += " ORDER BY m.added_at DESC, m.id DESC LIMIT ?"
+        sql += " ORDER BY m.shot_date IS NULL, m.shot_date DESC, m.added_at DESC, m.id DESC LIMIT ?"
         args.append(limit)
         return self.con.execute(sql, args).fetchall()
 
@@ -232,7 +313,7 @@ class LibraryService:
     def media_path(self, media_id: int) -> Path | None:
         require(self.s, "media.play")
         require_media_visible(self.con, self.s, media_id)
-        return resolve_media_path(self.con, media_id)
+        return resolve_media_path(self.con, media_id, reconnect=True)
 
     def segments(self, media_id: int) -> list[sqlite3.Row]:
         require_media_visible(self.con, self.s, media_id)
@@ -293,6 +374,9 @@ class LibraryService:
         with Tx(self.con):
             for mid in media_ids:
                 thumbs = [r[0] for r in self.con.execute("SELECT path FROM thumbnails WHERE media_id=?", (mid,))]
+                # retirée volontairement : ne pas la reproposer comme « nouvelle vidéo » d'un dossier suivi
+                self.con.execute("INSERT OR IGNORE INTO folder_skipped(volume_id, rel_path, reason) "
+                                 "SELECT volume_id, rel_path, 'removed' FROM media WHERE id=?", (mid,))
                 self.con.execute("DELETE FROM media WHERE id=?", (mid,))
                 for t in thumbs:
                     try:

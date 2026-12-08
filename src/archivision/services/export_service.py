@@ -35,7 +35,7 @@ class ExportService:
 
     def _src(self, media_id: int) -> Path:
         require_media_visible(self.con, self.s, media_id)
-        p = resolve_media_path(self.con, media_id)
+        p = resolve_media_path(self.con, media_id, reconnect=True)
         if p is None:
             raise FileNotFoundError("Fichier source introuvable (disque débranché ?).")
         return p

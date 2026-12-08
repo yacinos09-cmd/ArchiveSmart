@@ -327,6 +327,10 @@ class PlayerView(QWidget):
     def stop(self):
         self.player.stop()
 
+    def pause(self):
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+
     # ---------- Lecture ----------
     def _on_status(self, status):
         if status in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia) and self._pending_pos is not None:

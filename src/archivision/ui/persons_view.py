@@ -340,8 +340,9 @@ class FrequentFacesView(QWidget):
         self.clusters = []
         lay = QVBoxLayout(self)
         tip = QLabel("Regroupe les visages nets qui reviennent dans les vidéos analysées (« Détection des visages ») "
-                     "et ne correspondent à aucune personnalité. Nommez un groupe pour créer la fiche et retrouver "
-                     "toutes ses apparitions, ou ignorez-le (figurant, public…).")
+                     "et ne correspondent à aucune personnalité. Cliquez sur un visage pour voir la liste des vidéos "
+                     "où il apparaît. Nommez un groupe pour créer la fiche et retrouver toutes ses apparitions, ou "
+                     "ignorez-le (figurant, public…).")
         tip.setObjectName("muted")
         tip.setWordWrap(True)
         lay.addWidget(tip)
@@ -369,7 +370,35 @@ class FrequentFacesView(QWidget):
         self.grid.setSpacing(10)
         self.grid.setWordWrap(True)
         self.grid.itemDoubleClicked.connect(lambda _it: self.open_first())
-        lay.addWidget(self.grid, 1)
+        self.grid.currentItemChanged.connect(self._show_videos)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        self.videos_lbl = QLabel("Cliquez sur un visage pour voir les vidéos où il apparaît.")
+        self.videos_lbl.setObjectName("muted")
+        self.videos_lbl.setWordWrap(True)
+        rl.addWidget(self.videos_lbl)
+        self.videos = QTableWidget(0, 5)
+        self.videos.setHorizontalHeaderLabels(["", "Vidéo", "Date", "Apparitions", "Première → dernière"])
+        self.videos.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.videos.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.videos.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.videos.verticalHeader().setVisible(False)
+        self.videos.verticalHeader().setDefaultSectionSize(60)
+        self.videos.setIconSize(QSize(54, 54))
+        self.videos.setColumnWidth(0, 64)
+        self.videos.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        for col in (2, 3, 4):
+            self.videos.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.videos.setToolTip("Double-clic : ouvrir la vidéo à la première apparition de ce visage")
+        self.videos.doubleClicked.connect(self._open_video)
+        rl.addWidget(self.videos, 1)
+        self.video_rows = []
+        split = QSplitter()
+        split.addWidget(self.grid)
+        split.addWidget(right)
+        split.setSizes([520, 560])
+        lay.addWidget(split, 1)
         brow = QHBoxLayout()
         self.name_btn = set_primary(QPushButton("Nommer…"))
         self.name_btn.clicked.connect(self.name)
@@ -393,6 +422,7 @@ class FrequentFacesView(QWidget):
     def reload(self):
         self.clusters = self.svc().list_clusters()
         self.grid.clear()
+        self._show_videos(None)
         for c in self.clusters:
             it = QListWidgetItem(f"{c.n_videos} vidéo(s)\n{c.n_faces} image(s)")
             it.setData(Qt.UserRole, c.id)
@@ -455,6 +485,63 @@ class FrequentFacesView(QWidget):
         self._job.done.connect(done)
         self._job.failed.connect(failed)
         self._job.start()
+
+    def _show_videos(self, item, *_):
+        """Liste des vidéos où apparaît le visage sélectionné."""
+        self.videos.setRowCount(0)
+        self.video_rows = []
+        c = next((c for c in self.clusters if item is not None and c.id == item.data(Qt.UserRole)), None)
+        if c is None:
+            self.videos_lbl.setText("Cliquez sur un visage pour voir les vidéos où il apparaît.")
+            return
+        try:
+            self.video_rows = self.svc().videos(c.id)
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        n = len(self.video_rows)
+        self.videos_lbl.setText(f"Ce visage apparaît dans {n} vidéo(s). Double-clic : ouvrir à sa première "
+                                "apparition.")
+        self.videos.setRowCount(n)
+        for i, r in enumerate(self.video_rows):
+            self.videos.setItem(i, 0, QTableWidgetItem(""))
+            extra = f"\n{r['collection_name']}" if r["collection_name"] else ""
+            self.videos.setItem(i, 1, QTableWidgetItem(r["title"] + extra))
+            self.videos.item(i, 1).setToolTip(r["file_name"])
+            self.videos.setItem(i, 2, QTableWidgetItem(r["shot_date"] or "—"))
+            self.videos.setItem(i, 3, QTableWidgetItem(f"{r['n_faces']} image(s)"))
+            span = f"{fmt_ms(r['first_ts'], False)}" + (f" → {fmt_ms(r['last_ts'], False)}"
+                                                       if r["last_ts"] != r["first_ts"] else "")
+            self.videos.setItem(i, 4, QTableWidgetItem(span))
+        self._load_video_crops([r["best_face"] for r in self.video_rows[:40]])
+
+    def _load_video_crops(self, face_ids):
+        rows = list(self.video_rows)
+
+        def job(_worker):
+            con = self.ctx.new_connection()
+            try:
+                ps = PersonService(con, self.ctx.session)
+                return {fid: ps.face_crop(fid) for fid in face_ids if fid}
+            finally:
+                con.close()
+
+        def done(paths):
+            if rows != self.video_rows:                        # un autre visage a été sélectionné entre-temps
+                return
+            for i, r in enumerate(rows):
+                p = paths.get(r["best_face"])
+                if p and self.videos.item(i, 0):
+                    self.videos.item(i, 0).setIcon(QIcon(str(p)))
+
+        self._vcrops = Worker(job, self)
+        self._vcrops.done.connect(done)
+        self._vcrops.start()
+
+    def _open_video(self, index):
+        if 0 <= index.row() < len(self.video_rows):
+            r = self.video_rows[index.row()]
+            self.persons.open_media.emit(r["media_id"], max(0, r["first_ts"] - 1000), "")
 
     def _current(self):
         it = self.grid.currentItem()

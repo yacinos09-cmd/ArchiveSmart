@@ -110,6 +110,30 @@ def test_persons_page_and_visual_options(qapp, con, admin, colour_face_video, fa
     page._open(page.table.model().index(0, 0))
     qapp.processEvents()
     assert win.stack.currentWidget() is win.player and win.player.timeline.markers
+
+    # Visages fréquents : clic sur un visage -> liste des vidéos où il apparaît
+    from archivision.services.face_cluster_service import FaceClusterService
+
+    con.execute("DELETE FROM person_photos")                    # visage redevenu inconnu
+    assert FaceClusterService(con, admin).discover(min_faces=2)
+    win.show_page("persons")
+    page.tabs.setCurrentIndex(1)
+    freq = page.frequent
+    freq.reload()
+    freq.grid.setCurrentRow(0)
+    for _ in range(50):
+        qapp.processEvents()
+        if freq._vcrops.isFinished():
+            qapp.processEvents()
+            break
+        freq._vcrops.wait(100)
+    assert freq.videos.rowCount() == 1 and "1 vidéo" in freq.videos_lbl.text()
+    if shots:
+        win.grab().save(os.path.join(shots, "frequent_faces_videos.png"))
+    opened = []
+    page.open_media.connect(lambda *a: opened.append(a))
+    freq._open_video(freq.videos.model().index(0, 1))
+    assert opened and opened[0][1] >= 7000
     win.close()
 
 
@@ -222,4 +246,83 @@ def test_search_filters_and_reveal(qapp, con, admin, sample_video, tmp_path, mon
         "SELECT id FROM collections WHERE name='Nouvelle'").fetchone()[0]})
     win.coll_combo.reload()
     assert win.coll_combo.findText("Nouvelle") > 0
+    win.close()
+
+
+def test_network_watch_faces_and_player_pause(qapp, con, admin, sample_video, tmp_path, monkeypatch):
+    """Bouton « Disque réseau », nouvelles vidéos proposées à l'ouverture, liste des vidéos d'un visage
+    fréquent, pause du lecteur quand on quitte son onglet."""
+    import shutil
+
+    from PySide6.QtMultimedia import QMediaPlayer
+
+    from archivision.config import db_path
+    from archivision.indexing import jobs as jobq
+    from archivision.indexing.supervisor import IndexerProcess, run_indexer
+    from archivision.services.library_service import LibraryService
+    from archivision.services.watch_service import WatchService
+    from archivision.ui import library_view
+    from archivision.ui.context import AppContext
+    from archivision.ui.library_view import ImportDialog, NetworkDialog
+    from archivision.ui.main_window import MainWindow
+
+    dlg = ImportDialog([])
+    assert not dlg.watch.isEnabled()
+    folder = tmp_path / "suivi"
+    folder.mkdir()
+    shutil.copy(sample_video, folder / "a.mp4")
+    dlg._use_folder(folder)
+    assert dlg.watch.isEnabled() and dlg.watch.isChecked() and dlg.folder == folder and len(dlg.files) == 1
+    net = NetworkDialog()
+    net.address.setText("192.168.1.20")                       # partage manquant : message, pas d'exception
+    net._connect()
+    assert "partage" in net.status.text() and net.path is None
+
+    lib = LibraryService(con, admin)
+    WatchService(con, admin).add(folder)
+    lib.import_files([folder / "a.mp4"])
+    run_indexer(str(db_path()), threading.Event(), once=True)
+    shutil.copy(sample_video, folder / "b.mp4")
+    with open(folder / "b.mp4", "ab") as f:
+        f.write(b"nouvelle")
+
+    jobq.set_paused(con, True)
+    win = MainWindow(AppContext(db_path(), con, admin, IndexerProcess(db_path())), check_folders=False)
+    win.resize(1400, 860)
+    win.show()
+    shown = {}
+
+    def fake_exec(self):
+        shown["n"] = len(self.items)
+        if os.environ.get("ARCHIVISION_SHOTS"):
+            self.grab().save(os.path.join(os.environ["ARCHIVISION_SHOTS"], "new_videos.png"))
+        self.action = self.IMPORT
+        return QtWidgets.QDialog.Accepted
+
+    monkeypatch.setattr(library_view.NewVideosDialog, "exec", fake_exec)
+    monkeypatch.setattr(library_view.QMessageBox, "information", lambda *a, **k: None)
+    monkeypatch.setattr(win.ctx.indexer, "start", lambda: None)
+    win.library.check_new_videos(startup=True)
+    for _ in range(100):                                         # vérification puis import en arrière-plan
+        qapp.processEvents()
+        if getattr(win.library, "_import_new", None) is not None and win.library._import_new.isFinished():
+            qapp.processEvents()
+            break
+        threading.Event().wait(0.05)
+    assert shown == {"n": 1}
+    assert {m["file_name"] for m in lib.list_media()} == {"a.mp4", "b.mp4"}
+
+    # Lecteur : pause en changeant d'onglet
+    mid = lib.list_media()[0]["id"]
+    win.open_media(mid, 0, "")
+    qapp.processEvents()
+    calls = []
+    monkeypatch.setattr(win.player.player, "playbackState", lambda: QMediaPlayer.PlayingState)
+    monkeypatch.setattr(win.player.player, "pause", lambda: calls.append("pause"))
+    win.show_page("library")
+    assert calls == ["pause"]
+    win.show_page("persons")
+    win.persons.tabs.setCurrentIndex(1)
+    qapp.processEvents()
+    assert win.persons.frequent.videos.rowCount() == 0          # aucun visage sélectionné
     win.close()

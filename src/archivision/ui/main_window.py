@@ -51,7 +51,7 @@ class FacetCombo(QComboBox):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, ctx: AppContext):
+    def __init__(self, ctx: AppContext, check_folders: bool = True):
         super().__init__()
         self.ctx = ctx
         s = ctx.session
@@ -126,6 +126,12 @@ class MainWindow(QMainWindow):
         self.timer.start(3000)
         self._last_counts = None
         self._tick()
+        if check_folders and self.library is not None:
+            # Nouvelles vidéos dans les dossiers suivis : vérifiées en arrière-plan juste après l'ouverture
+            self._folders_timer = QTimer(self)
+            self._folders_timer.setSingleShot(True)
+            self._folders_timer.timeout.connect(lambda: self.library.check_new_videos(startup=True))
+            self._folders_timer.start(1500)
 
     def _add(self, key, label, widget):
         self.pages[key] = widget
@@ -137,6 +143,8 @@ class MainWindow(QMainWindow):
     def _switch(self, row):
         key = self.nav.item(row).data(Qt.UserRole)
         page = self.pages[key]
+        if self.player is not None and page is not self.player:
+            self.player.pause()                 # on quitte l'onglet Lecteur : la vidéo se met en pause
         self.stack.setCurrentWidget(page)
         if key == "library":
             page.reload_collections()
@@ -190,6 +198,8 @@ class MainWindow(QMainWindow):
         self._last_counts = c
 
     def closeEvent(self, e):
+        if getattr(self, "_folders_timer", None) is not None:
+            self._folders_timer.stop()
         if self.player:
             self.player.stop()
         self.timer.stop()
