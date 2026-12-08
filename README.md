@@ -108,6 +108,23 @@ Bibliothèque → *Analyses optionnelles…* pour les vidéos déjà importées)
   sur un résultat ; ouvre le dossier de la vidéo sur le disque avec le fichier sélectionné. Réservé aux rôles qui
   ont le droit *Copier le fichier original* (Administrateur, Archiviste par défaut) et tracé dans le journal d'audit.
 
+### 0.3.2
+
+- **Disque réseau (adresse IP)** : à l'import, *Disque réseau (adresse IP)…* puis l'adresse du dossier partagé
+  (`\\192.168.1.20\Archives`, `smb://192.168.1.20/Archives/JT` ou un nom de serveur), l'utilisateur
+  (`DOMAINE\utilisateur` si besoin) et le mot de passe. Windows peut mémoriser le mot de passe (Gestionnaire
+  d'identification) pour se reconnecter seul ; macOS monte le partage dans /Volumes. Le mot de passe n'est jamais
+  enregistré dans la base ArchiVision. Les vidéos sont retrouvées après une reconnexion, même si le partage est
+  remonté sous un autre nom.
+- **Dossiers suivis** : un dossier importé avec la case *Suivre ce dossier* (cochée par défaut) est revérifié à
+  chaque ouverture ; les nouvelles vidéos sont proposées (*Importer et indexer*, *Ignorer*, *Plus tard*) avec la
+  collection, le projet, le lieu et les analyses du premier import. Bibliothèque → *Dossiers suivis…* : liste,
+  *Vérifier maintenant*, *Ne plus suivre*. Les vidéos retirées, ignorées ou déjà présentes ailleurs ne sont pas
+  reproposées ; un dossier injoignable (disque débranché, réseau) est signalé sans bloquer.
+- **Visages fréquents** : un clic sur un visage affiche la liste des vidéos où il apparaît (vignette, date,
+  nombre d'images, premier et dernier timecode) ; double-clic pour ouvrir la vidéo à sa première apparition.
+- **Lecteur** : la vidéo se met en pause quand on quitte l'onglet Lecteur.
+
 ## Installation pour le développement (Windows 10/11 x64)
 
 1. Installer **Python 3.12 x64** (python.org, cocher « Add to PATH »).
